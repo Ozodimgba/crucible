@@ -20,9 +20,10 @@ use chainsmoker::{
 };
 use crucible::ingest::{
     AccountSet, BlockIngest, Count, Download, FilterTally, KeyList, PendingKeys, Run, RunCollector,
-    SnapshotOffer, StoredAccount, Want,
+    SnapshotArchive, SnapshotOffer, StoredAccount, Want,
     chainsmoker::{IngestEvent, IngestPlugin, repair_peers, snapshot_offers},
     download, keep, read_archive, resolve_pending, save_snapshot_file, write_run,
+    write_snapshot_archive,
 };
 
 use crate::repair_io::Repair;
@@ -318,7 +319,11 @@ fn ingest_snapshot(
         key_list.keys.len() - key_list.transaction_keys,
         pending_note(&key_list.pending),
     );
-    let OpenSnapshot { urls, first } = snapshot;
+    let OpenSnapshot {
+        newest,
+        urls,
+        first,
+    } = snapshot;
 
     // Pass one: keep what the filter wants.
     let mut tally = FilterTally::default();
@@ -358,6 +363,8 @@ fn ingest_snapshot(
         kept.len(),
         dir.display()
     );
+    let archive = write_snapshot_archive(&dir, newest)?;
+    println!("mini snapshot: {}", archive.display());
     Ok(())
 }
 
@@ -379,6 +386,8 @@ impl PeerCheck {
 
 /// A snapshot on a peer that answered.
 struct OpenSnapshot {
+    /// The archive taken at the snapshot slot.
+    newest: SnapshotArchive,
     /// The addresses of the snapshot's archives, newest first.
     urls: Vec<String>,
     /// The download of the first archive, already started.
@@ -397,7 +406,11 @@ fn open_snapshot(offers: &[SnapshotOffer]) -> Option<OpenSnapshot> {
             .chain([offer.full_url()])
             .collect();
         match download(&urls[0]) {
-            Ok(first) => Some(OpenSnapshot { urls, first }),
+            Ok(first) => Some(OpenSnapshot {
+                newest: offer.newest(),
+                urls,
+                first,
+            }),
             Err(e) => {
                 println!("  {e}");
                 None
@@ -604,6 +617,7 @@ fn print_kept(tally: &FilterTally, kept: &AccountSet) {
     print_count("programs", tally.programs);
     print_count("program code", tally.program_code);
     print_count("needed to work out other keys", tally.key_sources);
+    print_count("stake and vote accounts", tally.stake_and_vote);
     println!("dropped:");
     print_count("everything else", tally.dropped);
     println!(

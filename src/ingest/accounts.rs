@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use solana_pubkey::Pubkey;
-use solana_sdk_ids::bpf_loader_upgradeable;
+use solana_sdk_ids::{bpf_loader_upgradeable, stake, vote};
 
 use super::{archive::StoredAccount, keys::is_key_source};
 
@@ -23,6 +23,9 @@ pub enum Keep {
     /// Some transaction version needs it to work out keys it names
     /// indirectly. Today that means lookup tables.
     KeySource,
+    /// It is a stake or vote account. Agave will not load a bank unless every
+    /// one the bank knows about is there.
+    StakeOrVote,
 }
 
 /// Decide whether to keep an account. `None` means drop it.
@@ -37,6 +40,8 @@ pub fn keep(account: &StoredAccount, key_list: &HashSet<Pubkey>) -> Option<Keep>
         Some(Keep::ProgramCode)
     } else if is_key_source(account) {
         Some(Keep::KeySource)
+    } else if account.owner == stake::ID || account.owner == vote::ID {
+        Some(Keep::StakeOrVote)
     } else {
         None
     }
@@ -63,6 +68,7 @@ pub struct FilterTally {
     pub programs: Count,
     pub program_code: Count,
     pub key_sources: Count,
+    pub stake_and_vote: Count,
     pub dropped: Count,
 }
 
@@ -73,6 +79,7 @@ impl FilterTally {
             Some(Keep::Program) => &mut self.programs,
             Some(Keep::ProgramCode) => &mut self.program_code,
             Some(Keep::KeySource) => &mut self.key_sources,
+            Some(Keep::StakeOrVote) => &mut self.stake_and_vote,
             None => &mut self.dropped,
         };
         count.add(account);
@@ -242,6 +249,14 @@ mod filter_tests {
             (
                 account(someone, address_lookup_table::ID, false, &[0; 56]),
                 Some(Keep::KeySource),
+            ),
+            (
+                account(someone, stake::ID, false, &[0; 200]),
+                Some(Keep::StakeOrVote),
+            ),
+            (
+                account(someone, vote::ID, false, &[0; 100]),
+                Some(Keep::StakeOrVote),
             ),
             (account(someone, someone, false, &[0; 165]), None),
         ];

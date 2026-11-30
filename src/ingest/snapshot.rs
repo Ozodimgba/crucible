@@ -26,7 +26,12 @@ pub struct SnapshotOffer {
 impl SnapshotOffer {
     /// The slot this offer gives the state of.
     pub fn slot(&self) -> u64 {
-        self.incremental.unwrap_or(self.full).slot
+        self.newest().slot
+    }
+
+    /// The archive taken at that slot: the incremental one if there is one.
+    pub fn newest(&self) -> SnapshotArchive {
+        self.incremental.unwrap_or(self.full)
     }
 
     // The file names below assume zstd. That is Agave's default, and gossip

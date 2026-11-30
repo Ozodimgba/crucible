@@ -6,14 +6,19 @@
 //! - `accounts`: the kept accounts, laid out the way a snapshot's account files are.
 //! - `snapshot/`: the snapshot's own files that are not accounts, byte for
 //!   byte. The bank's state and its accounts hash are in there, untouched.
+//! - `snapshot-<slot>-<hash>.tar.zst`: the two above packed as a snapshot
+//!   archive in Agave's own layout, so Agave's loader can read it.
 
 use std::{
     fs::{self, File},
     io::{self, BufWriter, Read, Write},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
-use super::{AccountSet, Run, archive::write_account};
+use super::{AccountSet, Run, SnapshotArchive, archive::write_account};
+
+/// The largest account file Agave accepts.
+const MAX_ACCOUNT_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024;
 
 /// Write a run's blocks and its kept accounts into `dir`.
 pub fn write_run(dir: &Path, run: &Run, accounts: &AccountSet) -> io::Result<()> {
@@ -36,6 +41,34 @@ pub fn write_run(dir: &Path, run: &Run, accounts: &AccountSet) -> io::Result<()>
         write_account(&mut file, &account.as_stored(*key))?;
     }
     file.flush()
+}
+
+/// Pack `dir/snapshot` and `dir/accounts` into one snapshot archive, laid out
+/// and named the way Agave's own archives are. Returns where it was written.
+///
+/// `snapshot` is the archive the saved files came from. Its hash goes in the
+/// file name, because Agave checks the name against the bank inside.
+pub fn write_snapshot_archive(dir: &Path, snapshot: SnapshotArchive) -> io::Result<PathBuf> {
+    let SnapshotArchive { slot, hash } = snapshot;
+    let accounts = dir.join("accounts");
+    if fs::metadata(&accounts)?.len() > MAX_ACCOUNT_FILE_SIZE {
+        return Err(io::Error::other(
+            "the kept accounts are too big for one account file",
+        ));
+    }
+    let path = dir.join(format!("snapshot-{slot}-{hash}.tar.zst"));
+    let mut tar = tar::Builder::new(zstd::Encoder::new(File::create(&path)?, 0)?);
+
+    // Same order Agave writes them in: version, the bank's files, then accounts.
+    let saved = dir.join("snapshot");
+    tar.append_path_with_name(saved.join("version"), "version")?;
+    tar.append_dir_all("snapshots", saved.join("snapshots"))?;
+    tar.append_dir("accounts", dir)?;
+    // Agave wants one account file per slot. Ours all go in the snapshot's slot.
+    tar.append_path_with_name(&accounts, format!("accounts/{slot}.0"))?;
+
+    tar.into_inner()?.finish()?.flush()?;
+    Ok(path)
 }
 
 /// Save one of the snapshot's own files under `dir/snapshot`, keeping its path.
@@ -124,6 +157,64 @@ mod tests {
             })
             .unwrap();
         assert_eq!(seen, vec![(key, 9, owner, vec![1, 2, 3, 4, 5])]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_archive_has_agaves_layout_and_reads_back() {
+        let dir = test_dir("write-archive");
+        // What a run leaves behind: the snapshot's own files, and the kept accounts.
+        save_snapshot_file(&dir, "version", &b"1.2.0"[..]).unwrap();
+        save_snapshot_file(&dir, "snapshots/100/100", &b"bank state"[..]).unwrap();
+        save_snapshot_file(&dir, "snapshots/status_cache", &b"cache"[..]).unwrap();
+        let (key, owner) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let mut accounts = AccountSet::default();
+        let account = StoredAccount {
+            key,
+            lamports: 9,
+            rent_epoch: u64::MAX,
+            owner,
+            executable: false,
+            data: &[1, 2, 3],
+        };
+        accounts.offer(90, &account, true);
+        let run = Run {
+            snapshot_slot: 100,
+            blocks: Vec::new(),
+        };
+        write_run(&dir, &run, &accounts).unwrap();
+        let hash = Hash::new_from_array([1; 32]);
+
+        let path = write_snapshot_archive(&dir, SnapshotArchive { slot: 100, hash }).unwrap();
+
+        assert_eq!(
+            path.file_name().unwrap().to_str().unwrap(),
+            "snapshot-100-4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi.tar.zst"
+        );
+        let mut seen = Vec::new();
+        let mut others = Vec::new();
+        crate::ingest::read_archive(
+            File::open(&path).unwrap(),
+            |slot, account| seen.push((slot, account.key, account.lamports)),
+            |path, file| {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                others.push((path.to_string(), bytes));
+                Ok(())
+            },
+        )
+        .unwrap();
+        // The account is filed under the snapshot's slot.
+        assert_eq!(seen, vec![(100, key, 9)]);
+        others.sort();
+        assert_eq!(
+            others,
+            vec![
+                ("snapshots/100/100".to_string(), b"bank state".to_vec()),
+                ("snapshots/status_cache".to_string(), b"cache".to_vec()),
+                ("version".to_string(), b"1.2.0".to_vec()),
+            ]
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
