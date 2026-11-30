@@ -5,13 +5,19 @@
 //! The first time, the peer sends a ping instead, and we have to answer it
 //! before it will serve us.
 //!
-//! This file only builds and reads the packets. Sending them is up to the caller.
+//! This file builds and reads the packets. `socket` sends them and reads the
+//! replies, and needs the `chainsmoker` feature.
 
 use solana_gossip::ping_pong::{Ping, Pong};
 use solana_keypair::Keypair;
 use solana_ledger::shred::Shred;
 use solana_pubkey::Pubkey;
 use solana_signer::Signer;
+
+#[cfg(feature = "chainsmoker")]
+mod socket;
+#[cfg(feature = "chainsmoker")]
+pub use socket::Repair;
 
 /// Something we want a peer to send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

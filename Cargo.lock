@@ -1479,7 +1479,6 @@ dependencies = [
  "solana-system-transaction",
  "solana-transaction",
  "solana-unified-scheduler-pool",
- "solana-vote",
  "tar",
  "thiserror 2.0.21",
  "tokio",

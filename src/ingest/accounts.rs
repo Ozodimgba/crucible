@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::{bpf_loader_upgradeable, stake, vote};
 
-use super::{archive::StoredAccount, keys::is_key_source};
+use super::{keys::is_key_source, snapshot::StoredAccount};
 
 /// The upgradeable loader starts every account it owns with a number saying
 /// what the account is. This one means "program code".

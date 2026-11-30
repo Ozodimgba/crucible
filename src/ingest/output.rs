@@ -1,8 +1,7 @@
 //! Writes what ingest made to a folder on disk.
 //!
 //! The folder holds:
-//! - `run.txt`: the snapshot slot, then for each block its slot, its parent's
-//!   slot, and the real chain's bank hash where the run's votes tell us.
+//! - `run.txt`: the snapshot slot, then each block's slot and its parent's slot.
 //! - `blocks/<slot>.shreds`: one block's data shreds, in order, one after
 //!   another. Every data shred is the same size, so no separators are needed.
 //! - `accounts`: the kept accounts, laid out the way a snapshot's account files are.
@@ -17,7 +16,6 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use solana_hash::Hash;
 use solana_ledger::shred::Shred;
 
 use std::collections::HashSet;
@@ -27,11 +25,9 @@ use solana_pubkey::Pubkey;
 use super::{
     AccountSet, Run, SnapshotArchive,
     accounts::vote_identity,
-    archive::{AccountFileReader, write_account},
+    snapshot::{AccountFileReader, write_account},
 };
 
-/// What `run.txt` says for a bank hash the run's votes did not tell us.
-const UNKNOWN: &str = "unknown";
 /// The size of every data shred.
 const DATA_SHRED_SIZE: usize = 1203;
 /// The largest account file Agave accepts.
@@ -49,11 +45,8 @@ pub fn write_run(dir: &Path, run: &Run, accounts: &AccountSet) -> io::Result<()>
             file.write_all(shred.payload().as_ref())?;
         }
         file.flush()?;
-        let bank_hash = run
-            .bank_hash(block.slot)
-            .map_or(UNKNOWN.to_string(), |hash| hash.to_string());
         list.push_str(&format!(
-            "block {} parent {} bank_hash {bank_hash}\n",
+            "block {} parent {}\n",
             block.slot, block.parent_slot
         ));
     }
@@ -112,8 +105,6 @@ fn block_path(dir: &Path, slot: u64) -> PathBuf {
 pub struct ListedBlock {
     pub slot: u64,
     pub parent_slot: u64,
-    /// The real chain's bank hash for this block, if the run's votes told us.
-    pub bank_hash: Option<Hash>,
 }
 
 /// What `run.txt` in a folder says: the snapshot slot, then the blocks in order.
@@ -126,13 +117,10 @@ pub fn read_run_list(dir: &Path) -> io::Result<(u64, Vec<ListedBlock>)> {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words[..] {
             ["snapshot_slot", slot] => snapshot_slot = Some(slot.parse().map_err(|_| bad())?),
-            ["block", slot, "parent", parent, "bank_hash", hash] => blocks.push(ListedBlock {
+            // Older folders also list a bank hash. The block's footer has it now.
+            ["block", slot, "parent", parent, ..] => blocks.push(ListedBlock {
                 slot: slot.parse().map_err(|_| bad())?,
                 parent_slot: parent.parse().map_err(|_| bad())?,
-                bank_hash: match hash {
-                    UNKNOWN => None,
-                    hash => Some(hash.parse().map_err(|_| bad())?),
-                },
             }),
             _ => return Err(bad()),
         }
@@ -210,7 +198,7 @@ pub fn save_snapshot_file(dir: &Path, path: &str, mut contents: impl Read) -> io
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc};
+    use std::sync::Arc;
 
     use solana_entry::entry::create_ticks;
     use solana_hash::Hash;
@@ -219,7 +207,7 @@ mod tests {
     use solana_pubkey::Pubkey;
 
     use super::*;
-    use crate::ingest::{Block, BlockKeys, StoredAccount, archive::AccountFileReader};
+    use crate::ingest::{Block, BlockKeys, StoredAccount, snapshot::AccountFileReader};
 
     /// A fresh empty folder for one test.
     fn test_dir(name: &str) -> std::path::PathBuf {
@@ -252,22 +240,16 @@ mod tests {
     fn what_is_written_can_be_read_back() {
         let dir = test_dir("write-run");
         let shreds = data_shreds_of_slot(102);
-        let block = |slot, parent_slot, votes| Block {
+        let block = |slot, parent_slot| Block {
             slot,
             parent_slot,
             shreds: shreds.clone(),
             keys: BlockKeys::default(),
-            votes,
             recovered_shreds: 0,
         };
-        // The second block carries the votes that tell us the first one's bank hash.
-        let bank_hash = Hash::new_unique();
         let run = Run {
             snapshot_slot: 100,
-            blocks: vec![
-                block(102, 100, HashMap::new()),
-                block(103, 102, HashMap::from([((102, bank_hash), 7)])),
-            ],
+            blocks: vec![block(102, 100), block(103, 102)],
         };
         let (key, owner) = (Pubkey::new_unique(), Pubkey::new_unique());
         let mut accounts = AccountSet::default();
@@ -283,17 +265,10 @@ mod tests {
 
         write_run(&dir, &run, &accounts).unwrap();
 
-        let listed = |slot, parent_slot, bank_hash| ListedBlock {
-            slot,
-            parent_slot,
-            bank_hash,
-        };
+        let listed = |slot, parent_slot| ListedBlock { slot, parent_slot };
         assert_eq!(
             read_run_list(&dir).unwrap(),
-            (
-                100,
-                vec![listed(102, 100, Some(bank_hash)), listed(103, 102, None)]
-            )
+            (100, vec![listed(102, 100), listed(103, 102)])
         );
         let read_back = read_block_shreds(&dir, 102).unwrap();
         assert_eq!(read_back.len(), shreds.len());

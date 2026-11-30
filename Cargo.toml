@@ -6,21 +6,16 @@ license = "Apache-2.0"
 
 [features]
 default = ["chainsmoker"]
-# Get shreds from ChainSmoker. The binary needs this.
+# Get shreds from ChainSmoker. Only live ingest needs it.
 chainsmoker = [
     "dep:chainsmoker",
     "dep:async-trait",
     "dep:tokio",
-    "dep:agave-logger",
 ]
-
-[[bin]]
-name = "crucible"
-required-features = ["chainsmoker"]
 
 [dependencies]
 async-trait = { version = "0.1.89", optional = true }
-agave-logger = { version = "4.4.2", features = ["agave-unstable-api"], optional = true }
+agave-logger = { version = "4.4.2", features = ["agave-unstable-api"] }
 chainsmoker = { git = "https://github.com/Ozodimgba/chainsmoker", branch = "v.1.0.0-transition", optional = true }
 log = "0.4"
 agave-feature-set = { version = "4.4.2", features = ["agave-unstable-api"] }
@@ -43,7 +38,6 @@ solana-sdk-ids = "3.1"
 solana-sha256-hasher = "3.1"
 solana-transaction = { version = "5.0", features = ["blake3"] }
 solana-shred-version = "3.0"
-solana-vote = { version = "4.4.2", features = ["agave-unstable-api"] }
 solana-unified-scheduler-pool = { version = "4.4.2", features = ["agave-unstable-api"] }
 solana-signer = "4.0"
 tar = "0.4"

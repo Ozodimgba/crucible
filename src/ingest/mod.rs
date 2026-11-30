@@ -6,15 +6,13 @@
 //!   `recover` rebuilds missing ones.
 //! - `run`: picks the blocks that follow a snapshot.
 //! - `keys`: which accounts those blocks need.
-//! - `snapshot`: where to download the snapshot from.
-//! - `archive`: reads the snapshot as it streams by.
+//! - `snapshot`: finds, downloads and reads the snapshot as it streams by.
 //! - `accounts`: decides which accounts to keep, and holds them.
 //! - `output`: writes the blocks and the kept accounts to disk.
 //!
 //! Each source of shreds is a cargo feature. `chainsmoker` is the default one.
 
 mod accounts;
-mod archive;
 mod assembler;
 mod block;
 #[cfg(feature = "chainsmoker")]
@@ -26,9 +24,10 @@ mod repair;
 mod run;
 mod snapshot;
 
+#[cfg(feature = "chainsmoker")]
+pub use self::repair::Repair;
 pub use self::{
     accounts::{AccountSet, Count, FilterTally, Keep, KeptAccount, keep},
-    archive::{ArchiveSummary, StoredAccount, read_archive},
     assembler::{IncompleteBlock, IncompleteSet, RecoveryFailed},
     block::{
         Block, BlockIngest, DeshredError, DeshredFailed, IngestError, Inserted, footer_bank_hash,
@@ -42,5 +41,8 @@ pub use self::{
     recover::RecoverError,
     repair::{Reply, Want, read_reply, request as repair_request},
     run::{Run, RunCollector},
-    snapshot::{Download, DownloadError, SnapshotArchive, SnapshotOffer, download},
+    snapshot::{
+        ArchiveSummary, Download, DownloadError, SnapshotArchive, SnapshotOffer, StoredAccount,
+        download, read_archive,
+    },
 };

@@ -202,10 +202,16 @@ pub(crate) mod tests {
         let original = Bank::new_for_tests(&genesis_config);
         // One account a run would need, and many it would not.
         let (needed, owner) = (Pubkey::new_unique(), Pubkey::new_unique());
-        original.store_account(&needed, &AccountSharedData::new(777, 10, &owner));
+        original.store_account(
+            &needed,
+            &AccountSharedData::new_with_data(777, vec![0; 10], &owner),
+        );
         let unneeded: Vec<Pubkey> = (0..100).map(|_| Pubkey::new_unique()).collect();
         for key in &unneeded {
-            original.store_account(key, &AccountSharedData::new(5, 100, &owner));
+            original.store_account(
+                key,
+                &AccountSharedData::new_with_data(5, vec![0; 100], &owner),
+            );
         }
         original.fill_bank_with_ticks_for_tests();
         original.set_block_id(Some(solana_hash::Hash::default()));

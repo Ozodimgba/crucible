@@ -1,11 +1,25 @@
 //! Runs a run's blocks through a bank, the way a validator replays its
-//! ledger when it starts up.
+//! ledger when it starts up, and keeps track of the accounts they touch.
 //!
-//! Everything here is Agave's own code: its block store, its scheduler and
+//! Running them is all Agave's own code: its block store, its scheduler and
 //! its startup replay. We only put the blocks in and read the results out.
+//!
+//! The accounts they touch are for when a block's hash differs. Replay stops at
+//! that block, so [`accounts_not_held`] works out up front what every block
+//! will touch, and [`WriteRecorder`] hears every account Agave writes. Any of
+//! those the mini snapshot did not hold is either created by the blocks, or was
+//! missing and broke the hash.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
+use solana_account::{AccountSharedData, ReadableAccount};
+use solana_accounts_db::accounts_update_notifier_interface::{
+    AccountForGeyser, AccountsUpdateNotifierInterface,
+};
 use solana_genesis_config::GenesisConfig;
 use solana_hash::Hash;
 use solana_ledger::{
@@ -14,11 +28,14 @@ use solana_ledger::{
     leader_schedule_cache::LeaderScheduleCache,
     shred::Shred,
 };
+use solana_pubkey::Pubkey;
 use solana_runtime::{bank::Bank, bank_forks::BankForks};
 use solana_shred_version::compute_shred_version;
+use solana_transaction::sanitized::SanitizedTransaction;
 use solana_unified_scheduler_pool::DefaultSchedulerPool;
 
 use super::ReplayError;
+use crate::ingest::{BlockKeys, read_entries, resolve_pending_with};
 
 /// What replay made of one block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +119,90 @@ fn replay_error(error: &dyn std::fmt::Display) -> ReplayError {
     ReplayError::Replay(error.to_string())
 }
 
+/// What each block touches that the bank does not hold, by slot.
+///
+/// An account can be missing for two reasons: the block creates it, which is
+/// fine, or ingest failed to keep it. Only reading the snapshot tells them
+/// apart, which is what `add-accounts` does.
+pub fn accounts_not_held(
+    bank: &Bank,
+    blocks: &[Vec<Shred>],
+) -> Result<BTreeMap<u64, HashSet<Pubkey>>, ReplayError> {
+    let leaders = LeaderScheduleCache::new_from_bank(bank);
+    let table_data = |key: &Pubkey| bank.get_account(key).map(|account| account.data().to_vec());
+    let mut not_held = BTreeMap::new();
+    for shreds in blocks {
+        let Some(slot) = shreds.first().map(Shred::slot) else {
+            continue;
+        };
+        let entries =
+            read_entries(shreds).map_err(|e| ReplayError::Replay(format!("slot {slot}: {e}")))?;
+        let keys = BlockKeys::collect(&entries);
+        let mut touched = keys.keys;
+        touched.extend(resolve_pending_with(&keys.pending, table_data).keys);
+        touched.extend(
+            leaders
+                .slot_leader_at(slot, Some(bank))
+                .map(|leader| leader.id),
+        );
+        touched.retain(|key| bank.get_account(key).is_none());
+        not_held.insert(slot, touched);
+    }
+    Ok(not_held)
+}
+
+/// Remembers the key of every account written after the snapshot slot.
+#[derive(Debug)]
+pub struct WriteRecorder {
+    snapshot_slot: u64,
+    written: Mutex<HashSet<Pubkey>>,
+}
+
+impl WriteRecorder {
+    pub fn new(snapshot_slot: u64) -> Self {
+        Self {
+            snapshot_slot,
+            written: Mutex::default(),
+        }
+    }
+
+    /// Every account written so far.
+    pub fn written(&self) -> HashSet<Pubkey> {
+        self.written.lock().unwrap().clone()
+    }
+}
+
+impl AccountsUpdateNotifierInterface for WriteRecorder {
+    /// Loading the snapshot itself is not reported. Those accounts we already have.
+    fn snapshot_notifications_enabled(&self) -> bool {
+        false
+    }
+
+    fn notify_account_update(
+        &self,
+        slot: u64,
+        _bank_id: u64,
+        _account: &AccountSharedData,
+        _transaction: &Option<&SanitizedTransaction>,
+        pubkey: &Pubkey,
+        _write_version: u64,
+    ) {
+        if slot > self.snapshot_slot {
+            self.written.lock().unwrap().insert(*pubkey);
+        }
+    }
+
+    fn notify_account_restore_from_snapshot(
+        &self,
+        _slot: u64,
+        _write_version: u64,
+        _account: &AccountForGeyser<'_>,
+    ) {
+    }
+
+    fn notify_end_of_restore_from_snapshot(&self) {}
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -141,7 +242,10 @@ mod tests {
         let owner = Pubkey::new_unique();
         let unneeded: Vec<Pubkey> = (0..100).map(|_| Pubkey::new_unique()).collect();
         for key in &unneeded {
-            bank0.store_account(key, &AccountSharedData::new(5, 100, &owner));
+            bank0.store_account(
+                key,
+                &AccountSharedData::new_with_data(5, vec![0; 100], &owner),
+            );
         }
         bank0.fill_bank_with_ticks_for_tests();
         // Agave's banks need to belong to a set of forks before they can run programs.
@@ -208,7 +312,7 @@ mod tests {
         // Our side: trim the snapshot, load it, replay the same block.
         let mini = trim_snapshot(&complete, &unneeded, &dir.join("mini"));
         let mini_work = dir.join("work-mini");
-        let writes = Arc::new(crate::replay::WriteRecorder::new(1));
+        let writes = Arc::new(WriteRecorder::new(1));
         let mini_bank =
             load_bank(&mini, &genesis_config, &mini_work, Some(writes.clone())).unwrap();
         assert!(
@@ -218,7 +322,7 @@ mod tests {
         );
         // Before running, the only account the block touches that we don't
         // hold is the one it creates.
-        let not_held = crate::replay::accounts_not_held(&mini_bank, &[shreds.clone()]).unwrap();
+        let not_held = accounts_not_held(&mini_bank, &[shreds.clone()]).unwrap();
         assert_eq!(not_held[&2], std::collections::HashSet::from([recipient]));
 
         let on_mini = replay_blocks(mini_bank, &genesis_config, vec![shreds], &mini_work).unwrap();

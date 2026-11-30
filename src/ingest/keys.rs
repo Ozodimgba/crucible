@@ -305,7 +305,6 @@ mod key_list_tests {
             slot: 1,
             parent_slot: 0,
             shreds: Vec::new(),
-            votes: Default::default(),
             keys: BlockKeys {
                 transactions: 1,
                 keys: keys.iter().copied().collect(),

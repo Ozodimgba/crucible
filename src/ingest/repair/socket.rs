@@ -1,6 +1,4 @@
 //! Sends repair requests to peers and reads what they send back.
-//!
-//! Remove this file and its few uses in `main` to run without repair.
 
 use std::{
     collections::HashSet,
@@ -12,9 +10,12 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use chainsmoker::{Keypair, Shred};
-use crucible::ingest::{Reply, Want, chainsmoker::RepairPeer, read_reply, repair_request};
+use solana_keypair::Keypair;
+use solana_ledger::shred::Shred;
 use tokio::sync::mpsc::Sender;
+
+use super::{Reply, Want, read_reply, request as repair_request};
+use crate::ingest::chainsmoker::RepairPeer;
 
 /// How long the reader waits for a packet before it checks whether to stop.
 const READ_TIMEOUT: Duration = Duration::from_millis(500);

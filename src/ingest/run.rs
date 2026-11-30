@@ -1,8 +1,6 @@
 //! Collects the run of blocks that follows a snapshot.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-
-use solana_hash::Hash;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::Block;
 
@@ -16,29 +14,6 @@ pub struct Run {
     pub snapshot_slot: u64,
     /// Oldest first. The first block builds on the snapshot slot.
     pub blocks: Vec<Block>,
-}
-
-impl Run {
-    /// The real chain's bank hash for the block at `slot`: the one most votes
-    /// in the run's blocks name.
-    ///
-    /// `None` if no block in the run carries a vote for that slot. That is
-    /// normal for the last block or two, because votes for a block arrive in
-    /// the blocks after it.
-    pub fn bank_hash(&self, slot: u64) -> Option<Hash> {
-        let mut counts: HashMap<Hash, u32> = HashMap::new();
-        for block in &self.blocks {
-            for (&(voted_slot, hash), &count) in &block.votes {
-                if voted_slot == slot {
-                    *counts.entry(hash).or_default() += count;
-                }
-            }
-        }
-        counts
-            .into_iter()
-            .max_by_key(|&(_, count)| count)
-            .map(|(hash, _)| hash)
-    }
 }
 
 /// Keeps recent blocks and the snapshot slots peers announce, until some
@@ -164,7 +139,6 @@ mod tests {
             slot,
             parent_slot,
             shreds: Vec::new(),
-            votes: HashMap::new(),
             keys: BlockKeys::default(),
             recovered_shreds: 0,
         }
@@ -184,24 +158,6 @@ mod tests {
         assert!(!collector.add_snapshot_slot(20));
         collector.push(block(21, 20));
         assert!(collector.add_snapshot_slot(20));
-    }
-
-    #[test]
-    fn the_bank_hash_of_a_block_is_the_one_most_votes_name() {
-        let (real, minority) = (Hash::new_unique(), Hash::new_unique());
-        let mut second = block(2, 1);
-        second.votes = HashMap::from([((1, real), 40), ((1, minority), 3)]);
-        let mut third = block(3, 2);
-        third.votes = HashMap::from([((1, real), 25), ((2, real), 50)]);
-        let run = Run {
-            snapshot_slot: 0,
-            blocks: vec![block(1, 0), second, third],
-        };
-
-        assert_eq!(run.bank_hash(1), Some(real));
-        assert_eq!(run.bank_hash(2), Some(real));
-        // Nothing in the run votes on the last block yet.
-        assert_eq!(run.bank_hash(3), None);
     }
 
     #[test]

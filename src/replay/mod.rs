@@ -1,23 +1,13 @@
 //! Replay runs a run's blocks through the Agave runtime, starting from its
-//! mini snapshot.
+//! mini snapshot, and checks each block's bank hash against the chain's.
 //!
-//! The files, in the order the work happens:
 //! - `load`: loads the mini snapshot into a bank.
-//! - `needs`: works out every account the blocks will touch, before running them.
-//! - `blocks`: runs the blocks through that bank.
-//! - `writes`: lists every account Agave writes, to catch any the mini
-//!   snapshot was missing.
-//!
-//! Checking the bank hashes against the real chain's is not built yet.
+//! - `blocks`: runs the blocks through that bank, and tracks the accounts they touch.
 
 mod blocks;
 mod load;
-mod needs;
-mod writes;
 
 pub use self::{
-    blocks::{ReplayedBlock, replay_blocks},
+    blocks::{ReplayedBlock, WriteRecorder, accounts_not_held, replay_blocks},
     load::{GENESIS_ARCHIVE, ReplayError, find_snapshot, load_bank, load_genesis},
-    needs::accounts_not_held,
-    writes::WriteRecorder,
 };
