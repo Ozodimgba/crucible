@@ -3,10 +3,13 @@
 //! [`BlockIngest`] takes shreds from anywhere through
 //! [`BlockIngest::insert_shred`] and gives back a [`Block`] each time one is complete.
 
-use std::{sync::Arc, time::Instant};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use solana_entry::{block_component::BlockComponent, entry::Entry};
+use solana_hash::Hash;
 use solana_ledger::shred::{self, Shred, Shredder};
+use solana_sdk_ids::vote;
+use solana_vote::vote_parser::parse_vote_transaction;
 
 use super::{
     assembler::{Assembler, IncompleteBlock, RecoveryFailed},
@@ -38,8 +41,14 @@ pub struct Block {
     /// The slot of the block this one builds on. Not always `slot - 1`,
     /// because a slot can pass without a block.
     pub parent_slot: u64,
-    pub entries: Vec<Entry>,
+    /// The block's data shreds, in order, as the leader made them. Agave's
+    /// replay reads a block from its shreds, so these are what gets saved.
+    pub shreds: Vec<Arc<Shred>>,
     pub keys: BlockKeys,
+    /// The votes in this block. Each vote names a slot and the bank hash its
+    /// validator got for it. This counts the votes for each pair, and it is
+    /// how we learn the real chain's bank hashes without asking anyone.
+    pub votes: HashMap<(u64, Hash), u32>,
     /// Data shreds that had to be rebuilt from code shreds.
     pub recovered_shreds: usize,
 }
@@ -99,8 +108,9 @@ impl BlockIngest {
             slot,
             parent_slot,
             keys: BlockKeys::collect(&entries),
-            entries,
+            votes: collect_votes(&entries),
             recovered_shreds: shreds.recovered(),
+            shreds: shreds.into_data_shreds(),
         }))
     }
 }
@@ -115,6 +125,32 @@ pub enum DeshredError {
     Parent(shred::Error),
     #[error("the block has no data shreds")]
     Empty,
+}
+
+/// Count the votes in a block's transactions, by the slot and bank hash they name.
+fn collect_votes(entries: &[Entry]) -> HashMap<(u64, Hash), u32> {
+    let mut votes = HashMap::new();
+    for transaction in entries.iter().flat_map(|entry| &entry.transactions) {
+        // Most transactions are not votes. Check the program before copying one.
+        let message = &transaction.message;
+        let program = message.instructions().first().and_then(|instruction| {
+            message
+                .static_account_keys()
+                .get(usize::from(instruction.program_id_index))
+        });
+        if program != Some(&vote::ID) {
+            continue;
+        }
+        let voted = transaction
+            .clone()
+            .into_legacy_transaction()
+            .and_then(|transaction| parse_vote_transaction(&transaction))
+            .and_then(|(_, vote, _, _)| vote.last_voted_slot_hash());
+        if let Some(voted) = voted {
+            *votes.entry(voted).or_default() += 1;
+        }
+    }
+    votes
 }
 
 /// The slot of the block this one builds on. Every data shred of a block says it.
@@ -204,7 +240,8 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].slot, 2_000);
         assert_eq!(blocks[0].parent_slot, 1_999);
-        assert_eq!(blocks[0].entries.len(), 64);
+        assert!(!blocks[0].shreds.is_empty());
+        assert!(blocks[0].shreds.iter().all(|shred| shred.is_data()));
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].slot, 1_000);
     }
@@ -258,6 +295,46 @@ mod read_tests {
             data_shreds.extend(shreds.into_iter().filter(|shred| shred.is_data()));
         }
         data_shreds
+    }
+
+    #[test]
+    fn counts_the_votes_in_a_block() {
+        let (node, vote_account) = (Keypair::new(), Keypair::new());
+        let (bank_hash, other_hash) = (Hash::new_unique(), Hash::new_unique());
+        let vote = |slot, hash| {
+            solana_vote::vote_transaction::new_vote_transaction(
+                vec![slot],
+                hash,
+                Hash::new_unique(),
+                &node,
+                &vote_account,
+                &vote_account,
+                None,
+            )
+        };
+        let transfer = solana_system_transaction::transfer(
+            &node,
+            &Keypair::new().pubkey(),
+            1,
+            Hash::new_unique(),
+        );
+        let hash = Hash::new_unique();
+        let entries = [
+            next_entry(&hash, 1, vec![vote(100, bank_hash), transfer]),
+            next_entry(&hash, 1, vec![vote(100, bank_hash), vote(100, other_hash)]),
+            next_entry(&hash, 1, vec![vote(101, other_hash)]),
+        ];
+
+        let votes = collect_votes(&entries);
+
+        assert_eq!(
+            votes,
+            HashMap::from([
+                ((100, bank_hash), 2),
+                ((100, other_hash), 1),
+                ((101, other_hash), 1),
+            ])
+        );
     }
 
     #[test]

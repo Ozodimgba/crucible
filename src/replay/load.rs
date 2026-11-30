@@ -36,6 +36,8 @@ pub enum ReplayError {
     },
     #[error("Agave could not load the snapshot: {0}")]
     Load(#[from] agave_snapshots::error::SnapshotError),
+    #[error("Agave could not replay the blocks: {0}")]
+    Replay(String),
 }
 
 /// Read the chain's genesis from the archive ingest saved in `dir`.
@@ -119,7 +121,7 @@ pub fn load_bank(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs::File;
 
     use agave_snapshots::snapshot_archive_info::SnapshotArchiveInfoGetter;
@@ -136,8 +138,47 @@ mod tests {
         write_snapshot_archive,
     };
 
+    /// Cut `unneeded` accounts out of a complete snapshot Agave wrote, the
+    /// way ingest does with a peer's snapshot. Returns the mini snapshot.
+    pub(crate) fn trim_snapshot(
+        complete: &FullSnapshotArchiveInfo,
+        unneeded: &[Pubkey],
+        mini_dir: &Path,
+    ) -> PathBuf {
+        let mut kept = AccountSet::default();
+        read_archive(
+            File::open(complete.path()).unwrap(),
+            |slot, account| kept.offer(slot, &account, !unneeded.contains(&account.key)),
+            |path, file| save_snapshot_file(mini_dir, path, file),
+        )
+        .unwrap();
+        let run = Run {
+            snapshot_slot: complete.slot(),
+            blocks: Vec::new(),
+        };
+        write_run(mini_dir, &run, &kept).unwrap();
+        let snapshot = SnapshotArchive {
+            slot: complete.slot(),
+            hash: complete.hash().0,
+        };
+        write_snapshot_archive(mini_dir, snapshot).unwrap()
+    }
+
+    /// Where Agave should write a complete snapshot during a test.
+    pub(crate) fn agave_snapshot_dirs(dir: &Path) -> SnapshotConfig {
+        let config = SnapshotConfig {
+            bank_snapshots_dir: dir.join("agave-bank-snapshots"),
+            full_snapshot_archives_dir: dir.join("agave-archives"),
+            incremental_snapshot_archives_dir: dir.join("agave-archives"),
+            ..SnapshotConfig::default()
+        };
+        fs::create_dir_all(&config.bank_snapshots_dir).unwrap();
+        fs::create_dir_all(&config.full_snapshot_archives_dir).unwrap();
+        config
+    }
+
     /// A fresh empty folder for one test.
-    fn test_dir(name: &str) -> PathBuf {
+    pub(crate) fn test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("crucible-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -165,38 +206,11 @@ mod tests {
         original.set_block_id(Some(solana_hash::Hash::default()));
 
         // Agave writes a normal, complete snapshot of it.
-        let agave_dirs = SnapshotConfig {
-            bank_snapshots_dir: dir.join("agave-bank-snapshots"),
-            full_snapshot_archives_dir: dir.join("agave-archives"),
-            incremental_snapshot_archives_dir: dir.join("agave-archives"),
-            ..SnapshotConfig::default()
-        };
-        fs::create_dir_all(&agave_dirs.bank_snapshots_dir).unwrap();
-        fs::create_dir_all(&agave_dirs.full_snapshot_archives_dir).unwrap();
-        let complete = bank_to_full_snapshot_archive(&agave_dirs, &original).unwrap();
+        let complete =
+            bank_to_full_snapshot_archive(&agave_snapshot_dirs(&dir), &original).unwrap();
 
         // We read it the way ingest reads a peer's snapshot, and drop the unneeded accounts.
-        let mini_dir = dir.join("mini");
-        let mut kept = AccountSet::default();
-        read_archive(
-            File::open(complete.path()).unwrap(),
-            |slot, account| kept.offer(slot, &account, !unneeded.contains(&account.key)),
-            |path, file| save_snapshot_file(&mini_dir, path, file),
-        )
-        .unwrap();
-        let run = Run {
-            snapshot_slot: complete.slot(),
-            blocks: Vec::new(),
-        };
-        write_run(&mini_dir, &run, &kept).unwrap();
-        let mini = write_snapshot_archive(
-            &mini_dir,
-            SnapshotArchive {
-                slot: complete.slot(),
-                hash: complete.hash().0,
-            },
-        )
-        .unwrap();
+        let mini = trim_snapshot(&complete, &unneeded, &dir.join("mini"));
         assert!(fs::metadata(&mini).unwrap().len() < fs::metadata(complete.path()).unwrap().len());
 
         // Agave loads the mini snapshot with our settings.

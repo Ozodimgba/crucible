@@ -22,11 +22,11 @@ use crucible::ingest::{
     AccountSet, BlockIngest, Count, Download, FilterTally, KeyList, PendingKeys, Run, RunCollector,
     SnapshotArchive, SnapshotOffer, StoredAccount, Want,
     chainsmoker::{IngestEvent, IngestPlugin, repair_peers, snapshot_offers},
-    download, keep, read_archive, resolve_pending, save_snapshot_file, write_run,
-    write_snapshot_archive,
+    download, keep, read_archive, read_block_shreds, read_run_list, resolve_pending,
+    save_snapshot_file, write_run, write_snapshot_archive,
 };
 
-use crucible::replay::{GENESIS_ARCHIVE, find_snapshot, load_bank, load_genesis};
+use crucible::replay::{GENESIS_ARCHIVE, find_snapshot, load_bank, load_genesis, replay_blocks};
 
 use crate::repair_io::Repair;
 
@@ -37,7 +37,8 @@ const USAGE: &str = "usage:
       Collect a run of blocks that follows a snapshot, then read that
       snapshot and keep the accounts the run needs.
   crucible replay <folder>
-      Load the mini snapshot in a folder the first command wrote.
+      Load the mini snapshot in a folder the first command wrote, and
+      replay its blocks through Agave. Needs no network.
   crucible read-snapshot <url> [url...]
       Stream snapshot archives and report what would be kept from them.
   Put --max-mb <megabytes> anywhere to stop each download early.
@@ -412,18 +413,51 @@ fn save_genesis(url: &str, dir: &Path) -> Result<(), MainError> {
     Ok(())
 }
 
-/// Load a run's mini snapshot into an Agave bank. `dir` is a folder ingest wrote.
+/// Load a run's mini snapshot into an Agave bank and replay its blocks.
+/// `dir` is a folder ingest wrote. Nothing here uses the network.
 fn replay(dir: &Path) -> Result<(), MainError> {
     let genesis = load_genesis(dir)?;
     let snapshot = find_snapshot(dir)?;
+    let work_dir = dir.join("work");
+
     println!("loading {}", snapshot.display());
     let started = Instant::now();
-    let bank = load_bank(&snapshot, &genesis, &dir.join("work"))?;
+    let bank = load_bank(&snapshot, &genesis, &work_dir)?;
     println!(
         "loaded in {:?}: bank at slot {}, bank hash {}",
         started.elapsed(),
         bank.slot(),
         bank.hash()
+    );
+
+    let (_snapshot_slot, blocks) = read_run_list(dir)?;
+    let shreds: Result<Vec<_>, _> = blocks
+        .iter()
+        .map(|block| read_block_shreds(dir, block.slot))
+        .collect();
+    let started = Instant::now();
+    let replayed = replay_blocks(bank, &genesis, shreds?, &work_dir)?;
+    let mut matched = 0;
+    for (block, listed) in replayed.iter().zip(&blocks) {
+        // The real chain's hash comes from the votes ingest saw in the run.
+        let verdict = match listed.bank_hash {
+            Some(real) if real == block.bank_hash => {
+                matched += 1;
+                "matches the chain".to_string()
+            }
+            Some(real) => format!("DIFFERS, the chain has {real}"),
+            None => "the chain's hash is unknown".to_string(),
+        };
+        println!(
+            "slot {}: {} transactions, bank hash {}, {verdict}",
+            block.slot, block.transactions, block.bank_hash
+        );
+    }
+    println!(
+        "replayed {} of {} blocks in {:?}. {matched} match the chain.",
+        replayed.len(),
+        blocks.len(),
+        started.elapsed()
     );
     Ok(())
 }

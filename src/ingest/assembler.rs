@@ -97,6 +97,11 @@ impl SlotShreds {
         self.data.values().map(Arc::as_ref)
     }
 
+    /// Give up the data shreds, in index order.
+    pub fn into_data_shreds(self) -> Vec<Arc<Shred>> {
+        self.data.into_values().collect()
+    }
+
     pub fn recovered(&self) -> usize {
         self.recovered
     }

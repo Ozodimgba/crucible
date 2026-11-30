@@ -55,6 +55,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "agave-banking-stage-ingress-types"
+version = "4.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46aeaa9ae54504621755a8a750da25316a0307d381952d303df57e0ae1483dd1"
+dependencies = [
+ "crossbeam-channel",
+ "solana-perf",
+]
+
+[[package]]
 name = "agave-bls-cert-verify"
 version = "4.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -121,6 +131,20 @@ dependencies = [
  "log",
  "slab",
  "smallvec",
+]
+
+[[package]]
+name = "agave-jemalloc"
+version = "4.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d0b1d16ab65604d4c9a8c0b5199a9412167960d307c763d2f3c726353180513"
+dependencies = [
+ "log",
+ "solana-metrics",
+ "thiserror 2.0.21",
+ "tikv-jemalloc-ctl",
+ "tikv-jemalloc-sys",
+ "tikv-jemallocator",
 ]
 
 [[package]]
@@ -1320,6 +1344,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "convert_case"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9"
+dependencies = [
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1438,10 +1471,13 @@ dependencies = [
  "solana-runtime",
  "solana-sdk-ids",
  "solana-sha256-hasher",
+ "solana-shred-version",
  "solana-signature",
  "solana-signer",
  "solana-system-transaction",
  "solana-transaction",
+ "solana-unified-scheduler-pool",
+ "solana-vote",
  "tar",
  "thiserror 2.0.21",
  "tokio",
@@ -1676,6 +1712,40 @@ name = "derivation-path"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e5c37193a1db1d8ed868c03ec7b152175f26160a5b740e5e484143877e0adf0"
+
+[[package]]
+name = "derive-where"
+version = "1.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e2b94854e8576378ccda7c8de8a66ed8b4e8acbd2c50ec3418ea6c8aaf4b567"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "derive_more"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d751e9e49156b02b44f9c1815bcb94b984cdcc4396ecc32521c739452808b134"
+dependencies = [
+ "derive_more-impl",
+]
+
+[[package]]
+name = "derive_more-impl"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "799a97264921d8623a957f6c3b9011f3b5492f557bbb7a5a19b7fa6d06ba8dcb"
+dependencies = [
+ "convert_case",
+ "proc-macro2",
+ "quote",
+ "rustc_version",
+ "syn 2.0.119",
+ "unicode-xid",
+]
 
 [[package]]
 name = "digest"
@@ -6270,6 +6340,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-poh"
+version = "4.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bf61b0051e390b5df748f24335f19b4ab9fa9467ab02fe775b96ee97364cb9c"
+dependencies = [
+ "agave-cpu-utils",
+ "agave-votor-messages",
+ "arc-swap",
+ "crossbeam-channel",
+ "log",
+ "qualifier_attr",
+ "solana-clock",
+ "solana-entry",
+ "solana-hash",
+ "solana-leader-schedule",
+ "solana-ledger",
+ "solana-measure",
+ "solana-metrics",
+ "solana-poh-config",
+ "solana-pubkey 4.4.0",
+ "solana-runtime",
+ "solana-transaction",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solana-poh-config"
 version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7551,6 +7647,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-unified-scheduler-pool"
+version = "4.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f583ec1dd1937321013406cac5b7e0b3377a3bd006f152b5c89b1d0490525d00"
+dependencies = [
+ "agave-banking-stage-ingress-types",
+ "agave-jemalloc",
+ "assert_matches",
+ "crossbeam-channel",
+ "dashmap",
+ "derive-where",
+ "derive_more",
+ "log",
+ "scopeguard",
+ "solana-clock",
+ "solana-cost-model",
+ "solana-metrics",
+ "solana-poh",
+ "solana-pubkey 4.4.0",
+ "solana-runtime",
+ "solana-runtime-transaction",
+ "solana-svm",
+ "solana-svm-timings",
+ "solana-transaction-error",
+ "solana-unified-scheduler-logic",
+ "static_assertions",
+]
+
+[[package]]
 name = "solana-version"
 version = "4.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8182,6 +8307,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "tikv-jemalloc-ctl"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "661f1f6a57b3a36dc9174a2c10f19513b4866816e13425d3e418b11cc37bc24c"
+dependencies = [
+ "libc",
+ "paste",
+ "tikv-jemalloc-sys",
+]
+
+[[package]]
+name = "tikv-jemalloc-sys"
+version = "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd8aa5b2ab86a2cefa406d889139c162cbb230092f7d1d7cbc1716405d852a3b"
+dependencies = [
+ "cc",
+ "libc",
+]
+
+[[package]]
+name = "tikv-jemallocator"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0359b4327f954e0567e69fb191cf1436617748813819c94b8cd4a431422d053a"
+dependencies = [
+ "libc",
+ "tikv-jemalloc-sys",
+]
+
+[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8505,10 +8661,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "unicode-segmentation"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
+
+[[package]]
 name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
+name = "unicode-xid"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "unit-prefix"

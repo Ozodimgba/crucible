@@ -32,7 +32,10 @@ pub use self::{
     assembler::{IncompleteBlock, IncompleteSet, RecoveryFailed},
     block::{Block, BlockIngest, DeshredError, DeshredFailed, IngestError, Inserted},
     keys::{BlockKeys, KeyList, PendingKeys, Resolved, resolve_pending},
-    output::{save_snapshot_file, write_run, write_snapshot_archive},
+    output::{
+        ListedBlock, read_block_shreds, read_run_list, save_snapshot_file, write_run,
+        write_snapshot_archive,
+    },
     recover::RecoverError,
     repair::{Reply, Want, read_reply, request as repair_request},
     run::{Run, RunCollector},

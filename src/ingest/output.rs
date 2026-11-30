@@ -1,8 +1,10 @@
 //! Writes what ingest made to a folder on disk.
 //!
 //! The folder holds:
-//! - `run.txt`: the snapshot slot, then each block's slot and its parent's slot.
-//! - `blocks/<slot>.entries`: one block's entries, encoded the way shreds carry them.
+//! - `run.txt`: the snapshot slot, then for each block its slot, its parent's
+//!   slot, and the real chain's bank hash where the run's votes tell us.
+//! - `blocks/<slot>.shreds`: one block's data shreds, in order, one after
+//!   another. Every data shred is the same size, so no separators are needed.
 //! - `accounts`: the kept accounts, laid out the way a snapshot's account files are.
 //! - `snapshot/`: the snapshot's own files that are not accounts, byte for
 //!   byte. The bank's state and its accounts hash are in there, untouched.
@@ -15,8 +17,15 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use solana_hash::Hash;
+use solana_ledger::shred::Shred;
+
 use super::{AccountSet, Run, SnapshotArchive, archive::write_account};
 
+/// What `run.txt` says for a bank hash the run's votes did not tell us.
+const UNKNOWN: &str = "unknown";
+/// The size of every data shred.
+const DATA_SHRED_SIZE: usize = 1203;
 /// The largest account file Agave accepts.
 const MAX_ACCOUNT_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024;
 
@@ -27,10 +36,16 @@ pub fn write_run(dir: &Path, run: &Run, accounts: &AccountSet) -> io::Result<()>
 
     let mut list = format!("snapshot_slot {}\n", run.snapshot_slot);
     for block in &run.blocks {
-        let entries = wincode::serialize(&block.entries).map_err(io::Error::other)?;
-        fs::write(blocks_dir.join(format!("{}.entries", block.slot)), entries)?;
+        let mut file = BufWriter::new(File::create(block_path(dir, block.slot))?);
+        for shred in &block.shreds {
+            file.write_all(shred.payload().as_ref())?;
+        }
+        file.flush()?;
+        let bank_hash = run
+            .bank_hash(block.slot)
+            .map_or(UNKNOWN.to_string(), |hash| hash.to_string());
         list.push_str(&format!(
-            "block {} parent {}\n",
+            "block {} parent {} bank_hash {bank_hash}\n",
             block.slot, block.parent_slot
         ));
     }
@@ -41,6 +56,62 @@ pub fn write_run(dir: &Path, run: &Run, accounts: &AccountSet) -> io::Result<()>
         write_account(&mut file, &account.as_stored(*key))?;
     }
     file.flush()
+}
+
+fn block_path(dir: &Path, slot: u64) -> PathBuf {
+    dir.join("blocks").join(format!("{slot}.shreds"))
+}
+
+/// One block as `run.txt` lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListedBlock {
+    pub slot: u64,
+    pub parent_slot: u64,
+    /// The real chain's bank hash for this block, if the run's votes told us.
+    pub bank_hash: Option<Hash>,
+}
+
+/// What `run.txt` in a folder says: the snapshot slot, then the blocks in order.
+pub fn read_run_list(dir: &Path) -> io::Result<(u64, Vec<ListedBlock>)> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "run.txt is not as expected");
+    let text = fs::read_to_string(dir.join("run.txt"))?;
+    let mut snapshot_slot = None;
+    let mut blocks = Vec::new();
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words[..] {
+            ["snapshot_slot", slot] => snapshot_slot = Some(slot.parse().map_err(|_| bad())?),
+            ["block", slot, "parent", parent, "bank_hash", hash] => blocks.push(ListedBlock {
+                slot: slot.parse().map_err(|_| bad())?,
+                parent_slot: parent.parse().map_err(|_| bad())?,
+                bank_hash: match hash {
+                    UNKNOWN => None,
+                    hash => Some(hash.parse().map_err(|_| bad())?),
+                },
+            }),
+            _ => return Err(bad()),
+        }
+    }
+    Ok((snapshot_slot.ok_or_else(bad)?, blocks))
+}
+
+/// Read back one block's data shreds from a folder [`write_run`] wrote.
+pub fn read_block_shreds(dir: &Path, slot: u64) -> io::Result<Vec<Shred>> {
+    let bytes = fs::read(block_path(dir, slot))?;
+    if bytes.len() % DATA_SHRED_SIZE != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("block {slot}'s file is not a whole number of shreds"),
+        ));
+    }
+    bytes
+        .chunks(DATA_SHRED_SIZE)
+        .map(|shred| {
+            // The shred error can't be carried in an io error, so its text is.
+            Shred::new_from_serialized_shred(shred.to_vec())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+        })
+        .collect()
 }
 
 /// Pack `dir/snapshot` and `dir/accounts` into one snapshot archive, laid out
@@ -94,8 +165,12 @@ pub fn save_snapshot_file(dir: &Path, path: &str, mut contents: impl Read) -> io
 
 #[cfg(test)]
 mod tests {
-    use solana_entry::entry::{Entry, create_ticks};
+    use std::{collections::HashMap, sync::Arc};
+
+    use solana_entry::entry::create_ticks;
     use solana_hash::Hash;
+    use solana_keypair::Keypair;
+    use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
     use solana_pubkey::Pubkey;
 
     use super::*;
@@ -108,19 +183,46 @@ mod tests {
         dir
     }
 
+    /// The data shreds of a small block, made the way a leader makes them.
+    fn data_shreds_of_slot(slot: u64) -> Vec<Arc<Shred>> {
+        Shredder::new(slot, slot - 1, 0, 42)
+            .unwrap()
+            .make_merkle_shreds_from_entries(
+                &Keypair::new(),
+                &create_ticks(64, 1, Hash::new_unique()),
+                true,
+                Hash::new_unique(),
+                0,
+                0,
+                &ReedSolomonCache::default(),
+                &mut ProcessShredsStats::default(),
+            )
+            .into_iter()
+            .filter(|shred| shred.is_data())
+            .map(Arc::new)
+            .collect()
+    }
+
     #[test]
     fn what_is_written_can_be_read_back() {
         let dir = test_dir("write-run");
-        let entries = create_ticks(5, 1, Hash::new_unique());
+        let shreds = data_shreds_of_slot(102);
+        let block = |slot, parent_slot, votes| Block {
+            slot,
+            parent_slot,
+            shreds: shreds.clone(),
+            keys: BlockKeys::default(),
+            votes,
+            recovered_shreds: 0,
+        };
+        // The second block carries the votes that tell us the first one's bank hash.
+        let bank_hash = Hash::new_unique();
         let run = Run {
             snapshot_slot: 100,
-            blocks: vec![Block {
-                slot: 102,
-                parent_slot: 100,
-                entries: entries.clone(),
-                keys: BlockKeys::default(),
-                recovered_shreds: 0,
-            }],
+            blocks: vec![
+                block(102, 100, HashMap::new()),
+                block(103, 102, HashMap::from([((102, bank_hash), 7)])),
+            ],
         };
         let (key, owner) = (Pubkey::new_unique(), Pubkey::new_unique());
         let mut accounts = AccountSet::default();
@@ -136,13 +238,21 @@ mod tests {
 
         write_run(&dir, &run, &accounts).unwrap();
 
+        let listed = |slot, parent_slot, bank_hash| ListedBlock {
+            slot,
+            parent_slot,
+            bank_hash,
+        };
         assert_eq!(
-            fs::read_to_string(dir.join("run.txt")).unwrap(),
-            "snapshot_slot 100\nblock 102 parent 100\n"
+            read_run_list(&dir).unwrap(),
+            (
+                100,
+                vec![listed(102, 100, Some(bank_hash)), listed(103, 102, None)]
+            )
         );
-        let bytes = fs::read(dir.join("blocks/102.entries")).unwrap();
-        let read_back: Vec<Entry> = wincode::deserialize(&bytes).unwrap();
-        assert_eq!(read_back, entries);
+        let read_back = read_block_shreds(&dir, 102).unwrap();
+        assert_eq!(read_back.len(), shreds.len());
+        assert!(read_back.iter().zip(&shreds).all(|(a, b)| a == b.as_ref()));
 
         let bytes = fs::read(dir.join("accounts")).unwrap();
         let mut seen = Vec::new();
