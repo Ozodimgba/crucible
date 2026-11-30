@@ -1415,24 +1415,34 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 name = "crucible"
 version = "0.1.0"
 dependencies = [
+ "agave-feature-set",
  "agave-logger",
+ "agave-reserved-account-keys",
  "async-trait",
  "chainsmoker",
  "log",
  "reed-solomon-erasure",
+ "reqwest 0.12.28",
+ "solana-address-lookup-table-interface",
  "solana-entry",
+ "solana-gossip",
  "solana-hash",
  "solana-keypair",
  "solana-ledger",
  "solana-message",
  "solana-pubkey 4.4.0",
+ "solana-runtime",
+ "solana-sdk-ids",
  "solana-sha256-hasher",
+ "solana-signature",
  "solana-signer",
  "solana-system-transaction",
  "solana-transaction",
+ "tar",
  "thiserror 2.0.21",
  "tokio",
  "wincode",
+ "zstd",
 ]
 
 [[package]]

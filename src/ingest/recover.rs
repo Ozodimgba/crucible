@@ -51,11 +51,13 @@ impl Recoverer {
 
         // Holes are `None`.
         let mut pieces = set.lay_out(data, code);
-        let missing: Vec<usize> = (0..set.num_data).filter(|&i| pieces[i].is_none()).collect();
+        let missing: Vec<usize> = (0..set.header.num_data)
+            .filter(|&i| pieces[i].is_none())
+            .collect();
         if missing.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        if pieces.iter().flatten().count() < set.num_data {
+        if pieces.iter().flatten().count() < set.header.num_data {
             return Ok(None);
         }
 
@@ -76,9 +78,9 @@ impl Recoverer {
     }
 
     fn reed_solomon(&mut self, set: &FecSet) -> Result<&ReedSolomon, RecoverError> {
-        let key = (set.num_data, set.num_code);
+        let key = (set.header.num_data, set.header.num_code);
         if !self.reed_solomon.contains_key(&key) {
-            let reed_solomon = ReedSolomon::new(set.num_data, set.num_code)?;
+            let reed_solomon = ReedSolomon::new(set.header.num_data, set.header.num_code)?;
             self.reed_solomon.insert(key, reed_solomon);
         }
         Ok(&self.reed_solomon[&key])
@@ -127,38 +129,27 @@ const MERKLE_LEAF_PREFIX: &[u8] = b"\x00SOLANA_MERKLE_SHREDS_LEAF";
 struct FecSet<'a> {
     /// Bytes of the code shred this was read from.
     reference: &'a [u8],
+    /// What that code shred's headers say about the set.
+    header: CodeHeader,
     slot: u64,
     first_data_index: u32,
-    first_code_index: u32,
-    num_data: usize,
-    num_code: usize,
     /// The root the leader signed.
     merkle_root: Hash,
-    piece_len: usize,
-    proof_size: usize,
-    /// Shreds carry a second signature at the end.
-    resigned: bool,
 }
 
 impl<'a> FecSet<'a> {
     fn describe(code: &'a Shred) -> Result<Self, RecoverError> {
-        let header = CodeHeader::parse(code).ok_or(RecoverError::BadCodeHeader)?;
         Ok(Self {
             reference: code.payload().as_ref(),
+            header: CodeHeader::parse(code).ok_or(RecoverError::BadCodeHeader)?,
             slot: code.slot(),
             first_data_index: code.fec_set_index(),
-            first_code_index: header.first_code_index,
-            num_data: header.num_data,
-            num_code: header.num_code,
             merkle_root: code.merkle_root()?,
-            piece_len: header.piece_len,
-            proof_size: header.proof_size,
-            resigned: header.resigned,
         })
     }
 
     fn num_pieces(&self) -> usize {
-        self.num_data + self.num_code
+        self.header.num_data + self.header.num_code
     }
 
     /// The leader's signature. Every shred of the set has the same one.
@@ -168,7 +159,7 @@ impl<'a> FecSet<'a> {
 
     /// The previous set's merkle root. Every shred of the set carries it.
     fn chained_root(&self) -> &[u8] {
-        let start = CODE_HEADERS_END + self.piece_len;
+        let start = CODE_HEADERS_END + self.header.piece_len;
         &self.reference[start..start + MERKLE_ROOT_SIZE]
     }
 
@@ -183,13 +174,15 @@ impl<'a> FecSet<'a> {
         for shred in data {
             if let Some(position) = self.data_position(shred) {
                 let payload: &[u8] = shred.payload().as_ref();
-                pieces[position] = Some(payload[SIGNATURE_SIZE..][..self.piece_len].to_vec());
+                pieces[position] =
+                    Some(payload[SIGNATURE_SIZE..][..self.header.piece_len].to_vec());
             }
         }
         for shred in code {
             if let Some(position) = self.code_position(shred) {
                 let payload: &[u8] = shred.payload().as_ref();
-                pieces[position] = Some(payload[CODE_HEADERS_END..][..self.piece_len].to_vec());
+                pieces[position] =
+                    Some(payload[CODE_HEADERS_END..][..self.header.piece_len].to_vec());
             }
         }
         pieces
@@ -198,7 +191,7 @@ impl<'a> FecSet<'a> {
     fn data_position(&self, shred: &Shred) -> Option<usize> {
         let position = shred.index().checked_sub(self.first_data_index)? as usize;
         // A shred from a different version of the block would ruin the rebuild.
-        let belongs = position < self.num_data
+        let belongs = position < self.header.num_data
             && shred.payload().len() == DATA_SHRED_SIZE
             && shred.merkle_root().ok() == Some(self.merkle_root);
         belongs.then_some(position)
@@ -206,17 +199,17 @@ impl<'a> FecSet<'a> {
 
     fn code_position(&self, shred: &Shred) -> Option<usize> {
         let header = CodeHeader::parse(shred)?;
-        let belongs = header.num_data == self.num_data
-            && header.num_code == self.num_code
-            && header.first_code_index == self.first_code_index
+        let belongs = header.num_data == self.header.num_data
+            && header.num_code == self.header.num_code
+            && header.first_code_index == self.header.first_code_index
             && shred.merkle_root().ok() == Some(self.merkle_root);
-        belongs.then_some(self.num_data + header.position)
+        belongs.then_some(self.header.num_data + header.position)
     }
 
     /// The merkle tree of the whole set, one leaf per shred.
     fn merkle_tree(&self, pieces: &[Vec<u8>]) -> Result<MerkleTree, RecoverError> {
         let leaves = pieces.iter().enumerate().map(|(position, piece)| {
-            Ok(match position.checked_sub(self.num_data) {
+            Ok(match position.checked_sub(self.header.num_data) {
                 // Data shred. Its headers are inside the piece.
                 None => hashv(&[MERKLE_LEAF_PREFIX, piece, self.chained_root()]),
                 // Code shred. Its headers come before the piece.
@@ -236,7 +229,7 @@ impl<'a> FecSet<'a> {
     fn code_headers(&self, code_position: usize) -> [u8; CODE_HEADERS_END - SIGNATURE_SIZE] {
         let mut headers = [0u8; CODE_HEADERS_END - SIGNATURE_SIZE];
         headers.copy_from_slice(&self.reference[SIGNATURE_SIZE..CODE_HEADERS_END]);
-        let index = self.first_code_index + code_position as u32;
+        let index = self.header.first_code_index + code_position as u32;
         headers[INDEX_OFFSET - SIGNATURE_SIZE..][..4].copy_from_slice(&index.to_le_bytes());
         headers[POSITION_OFFSET - SIGNATURE_SIZE..][..2]
             .copy_from_slice(&(code_position as u16).to_le_bytes());
@@ -259,10 +252,10 @@ impl<'a> FecSet<'a> {
             payload.extend_from_slice(entry?);
             proof_entries += 1;
         }
-        if proof_entries != self.proof_size {
+        if proof_entries != self.header.proof_size {
             return Err(RecoverError::BadCodeHeader);
         }
-        if self.resigned {
+        if self.header.resigned {
             payload.extend_from_slice(&self.reference[CODE_SHRED_SIZE - SIGNATURE_SIZE..]);
         }
 

@@ -1,10 +1,17 @@
 //! Groups incoming shreds by slot.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use solana_ledger::shred::Shred;
+use solana_ledger::shred::{DATA_SHREDS_PER_FEC_BLOCK, Shred};
 
-use super::recover::{RecoverError, Recoverer, num_data_shreds};
+use super::{
+    recover::{RecoverError, Recoverer, num_data_shreds},
+    repair::Want,
+};
 
 /// Everything received so far for one slot.
 #[derive(Default)]
@@ -15,6 +22,8 @@ pub struct SlotShreds {
     code: BTreeMap<u32, BTreeMap<u32, Arc<Shred>>>,
     /// Data shreds rebuilt from code shreds.
     recovered: usize,
+    /// When we last asked peers for this slot's missing shreds.
+    asked: Option<Instant>,
 }
 
 impl SlotShreds {
@@ -92,6 +101,48 @@ impl SlotShreds {
         self.recovered
     }
 
+    /// The sets with missing data shreds, up to the highest shred we hold.
+    fn incomplete_sets(&self) -> Vec<IncompleteSet> {
+        let set_size = DATA_SHREDS_PER_FEC_BLOCK as u32;
+        let highest_data = self.data.keys().next_back().copied();
+        let highest_set = self.code.keys().next_back().copied();
+        let Some(highest) = highest_data.max(highest_set) else {
+            return Vec::new();
+        };
+        (0..=highest)
+            .step_by(set_size as usize)
+            .map(|first_data_index| IncompleteSet {
+                first_data_index,
+                data_shreds: self
+                    .data
+                    .range(first_data_index..first_data_index.saturating_add(set_size))
+                    .count(),
+                code_shreds: self.code.get(&first_data_index).map_or(0, BTreeMap::len),
+            })
+            .filter(|set| set.data_shreds < set_size as usize)
+            .collect()
+    }
+
+    /// What to ask peers for so this slot's block can be completed.
+    fn wanted(&self, slot: u64, wants: &mut Vec<Want>) {
+        let set_size = DATA_SHREDS_PER_FEC_BLOCK;
+        // If we have not seen the last shred, ask for it. It tells us how long the block is.
+        let highest = self.data.last_key_value();
+        if !highest.is_some_and(|(_, shred)| shred.last_in_slot()) {
+            let index = highest.map_or(0, |(index, _)| index + 1);
+            wants.push(Want::Highest { slot, index });
+        }
+        for set in self.incomplete_sets() {
+            // With 32 shreds of a set, the rest can be rebuilt. Ask only for what is short of that.
+            let held = set.data_shreds + set.code_shreds;
+            let first = set.first_data_index;
+            let missing = (first..first.saturating_add(set_size as u32))
+                .filter(|index| !self.data.contains_key(index))
+                .take(set_size.saturating_sub(held));
+            wants.extend(missing.map(|index| Want::Shred { slot, index }));
+        }
+    }
+
     /// Data shreds still missing. `None` if the last shred never arrived.
     fn missing_data_shreds(&self) -> Option<usize> {
         let (&index, shred) = self.data.last_key_value()?;
@@ -101,8 +152,17 @@ impl SlotShreds {
     }
 }
 
-/// A block the chain moved past before all its data shreds arrived.
+/// A set that is missing data shreds, and how much of it we held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncompleteSet {
+    /// Index of the set's first data shred.
+    pub first_data_index: u32,
+    pub data_shreds: usize,
+    pub code_shreds: usize,
+}
+
+/// A block the chain moved past before all its data shreds arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncompleteBlock {
     pub slot: u64,
     /// Data shreds we had.
@@ -110,6 +170,8 @@ pub struct IncompleteBlock {
     /// Data shreds still missing. `None` if the last shred never arrived,
     /// so we don't know how long the block is.
     pub missing: Option<usize>,
+    /// The sets with missing data shreds, up to the highest shred we saw.
+    pub sets: Vec<IncompleteSet>,
 }
 
 enum SlotState {
@@ -130,6 +192,14 @@ pub struct RecoveryFailed {
 /// A slot this far behind the newest one is dropped. That is about 13 seconds.
 /// Each slot we hold is roughly 2 MB of shreds.
 const MAX_SLOT_AGE: u64 = 32;
+
+/// Peers are asked for a slot's missing shreds once it is this many slots
+/// old. Before that, the shreds may simply still be on their way.
+const REPAIR_AFTER_SLOTS: u64 = 2;
+/// How long to wait for answers before asking for the same slot again.
+const REPAIR_RETRY: Duration = Duration::from_millis(500);
+/// The most shreds to ask for in one go, so we don't flood peers.
+const MAX_WANTS_PER_ROUND: usize = 256;
 
 /// One bucket of shreds per slot. Only recent slots are kept.
 #[derive(Default)]
@@ -184,6 +254,33 @@ impl Assembler {
         }
     }
 
+    /// What to ask peers for right now, oldest slot first. Call this often.
+    /// A slot is not asked about again until some time has passed.
+    pub fn wanted(&mut self, now: Instant) -> Vec<Want> {
+        let newest_to_repair = self.newest_slot.saturating_sub(REPAIR_AFTER_SLOTS);
+        let mut wants = Vec::new();
+        for (&slot, state) in self.slots.range_mut(..=newest_to_repair) {
+            if wants.len() >= MAX_WANTS_PER_ROUND {
+                break;
+            }
+            let SlotState::Collecting(shreds) = state else {
+                continue;
+            };
+            if shreds
+                .asked
+                .is_some_and(|asked| now.duration_since(asked) < REPAIR_RETRY)
+            {
+                continue;
+            }
+            let before = wants.len();
+            shreds.wanted(slot, &mut wants);
+            if wants.len() > before {
+                shreds.asked = Some(now);
+            }
+        }
+        wants
+    }
+
     /// Drop slots that are too old. Call until it returns `None`.
     /// Each call returns one dropped slot whose block was never complete.
     pub fn pop_expired(&mut self) -> Option<IncompleteBlock> {
@@ -199,6 +296,7 @@ impl Assembler {
                     slot,
                     data_shreds: shreds.data.len(),
                     missing: shreds.missing_data_shreds(),
+                    sets: shreds.incomplete_sets(),
                 });
             }
         }
@@ -373,6 +471,83 @@ mod tests {
     }
 
     #[test]
+    fn asks_for_a_missing_shred_once_the_slot_is_old_enough() {
+        let shreds = make_shreds();
+        let mut assembler = Assembler::default();
+        // No code shreds, and data shred 5 never arrives.
+        for shred in shreds
+            .iter()
+            .filter(|shred| shred.is_data() && shred.index() != 5)
+        {
+            assembler.insert(Arc::new(shred.clone())).unwrap();
+        }
+        let now = Instant::now();
+
+        // The slot is still fresh. The shred may be on its way.
+        assert_eq!(assembler.wanted(now), vec![]);
+
+        assembler
+            .insert(shred_of_slot(SLOT + REPAIR_AFTER_SLOTS))
+            .unwrap();
+        let missing = Want::Shred {
+            slot: SLOT,
+            index: 5,
+        };
+        assert_eq!(assembler.wanted(now), vec![missing]);
+        // Asking again right away would only repeat the request.
+        assert_eq!(assembler.wanted(now), vec![]);
+        assert_eq!(assembler.wanted(now + REPAIR_RETRY), vec![missing]);
+
+        // Once the shred arrives there is nothing left to ask for.
+        assembler.insert(Arc::new(shreds[5].clone())).unwrap();
+        assert!(assembler.take_if_full(SLOT).is_some());
+        assert_eq!(assembler.wanted(now + REPAIR_RETRY * 2), vec![]);
+    }
+
+    #[test]
+    fn asks_only_for_what_recovery_cannot_rebuild() {
+        let shreds = make_shreds();
+        let mut assembler = Assembler::default();
+        // The first set keeps 10 data and 10 code shreds. It needs 12 more to be rebuilt.
+        for shred in &shreds {
+            let in_first_set = shred.fec_set_index() == 0;
+            let lost = in_first_set
+                && ((shred.is_data() && shred.index() >= 10)
+                    || (shred.is_code() && shred.index() >= 10));
+            if !lost {
+                assembler.insert(Arc::new(shred.clone())).unwrap();
+            }
+        }
+        assembler
+            .insert(shred_of_slot(SLOT + REPAIR_AFTER_SLOTS))
+            .unwrap();
+
+        let expected: Vec<Want> = (10..22)
+            .map(|index| Want::Shred { slot: SLOT, index })
+            .collect();
+        assert_eq!(assembler.wanted(Instant::now()), expected);
+    }
+
+    #[test]
+    fn asks_for_the_last_shred_when_the_end_is_unknown() {
+        let shreds = make_shreds();
+        let mut assembler = Assembler::default();
+        // Only the first set arrives, so we don't know how long the block is.
+        for shred in shreds.iter().filter(|shred| shred.fec_set_index() == 0) {
+            assembler.insert(Arc::new(shred.clone())).unwrap();
+        }
+        assembler
+            .insert(shred_of_slot(SLOT + REPAIR_AFTER_SLOTS))
+            .unwrap();
+
+        let end = Want::Highest {
+            slot: SLOT,
+            index: 32,
+        };
+        assert_eq!(assembler.wanted(Instant::now()), vec![end]);
+    }
+
+    #[test]
     fn incomplete_block_is_reported_once_the_chain_moves_past_it() {
         let shreds = make_shreds();
         let num_data = shreds.iter().filter(|shred| shred.is_data()).count();
@@ -401,6 +576,11 @@ mod tests {
                 slot: SLOT,
                 data_shreds: num_data - 1,
                 missing: Some(1),
+                sets: vec![IncompleteSet {
+                    first_data_index: 0,
+                    data_shreds: 31,
+                    code_shreds: 0,
+                }],
             })
         );
         assert_eq!(assembler.pop_expired(), None);

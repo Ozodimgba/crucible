@@ -7,7 +7,12 @@ license = "Apache-2.0"
 [features]
 default = ["chainsmoker"]
 # Get shreds from ChainSmoker. The binary needs this.
-chainsmoker = ["dep:chainsmoker", "dep:async-trait", "dep:tokio", "dep:agave-logger"]
+chainsmoker = [
+    "dep:chainsmoker",
+    "dep:async-trait",
+    "dep:tokio",
+    "dep:agave-logger",
+]
 
 [[bin]]
 name = "crucible"
@@ -18,22 +23,32 @@ async-trait = { version = "0.1.89", optional = true }
 agave-logger = { version = "4.4.2", features = ["agave-unstable-api"], optional = true }
 chainsmoker = { git = "https://github.com/Ozodimgba/chainsmoker", branch = "v.1.0.0-transition", optional = true }
 log = "0.4"
+agave-feature-set = { version = "4.4.2", features = ["agave-unstable-api"] }
+agave-reserved-account-keys = { version = "4.4.2", features = ["agave-unstable-api"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking"] }
 reed-solomon-erasure = { version = "6.0.0", features = ["simd-accel"] }
+solana-address-lookup-table-interface = { version = "4.0", features = ["bytemuck", "wincode"] }
 solana-entry = { version = "4.4.2", features = ["agave-unstable-api"] }
+solana-gossip = { version = "4.4.2", features = ["agave-unstable-api"] }
 solana-hash = "4.6"
 solana-pubkey = "4.3"
+solana-runtime = { version = "4.4.2", features = ["agave-unstable-api"] }
+solana-sdk-ids = "3.1"
 solana-sha256-hasher = "3.1"
+solana-signer = "4.0"
+tar = "0.4"
+solana-message = "5.0"
+solana-keypair = "4.0"
 solana-ledger = { version = "4.4.2", features = ["agave-unstable-api"] }
 thiserror = "2.0"
 tokio = { version = "1.47.1", features = ["rt-multi-thread", "sync"], optional = true }
 wincode = "0.6"
+zstd = "0.14"
 
 [dev-dependencies]
-solana-message = "5.0"
+solana-signature = { version = "3.5", features = ["verify"] }
 solana-transaction = "5.0"
-solana-signer = "4.0"
 solana-system-transaction = "5.0"
-solana-keypair = "4.0"
 
 # solana-ledger 4.x does not build with the crates.io rocksdb, so we use Agave's fork.
 # ChainSmoker has the same patch, but a patch in a dependency does not apply to us.
