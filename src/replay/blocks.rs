@@ -161,9 +161,10 @@ mod tests {
         let bank1 = Arc::new(bank1);
 
         // Slot 2 is the block to replay: one transfer, then the slot's ticks.
+        let recipient = Pubkey::new_unique();
         let transfer = solana_system_transaction::transfer(
             &mint_keypair,
-            &Pubkey::new_unique(),
+            &recipient,
             1_000_000,
             bank1.last_blockhash(),
         );
@@ -190,7 +191,8 @@ mod tests {
 
         // What Agave's replay gets on the complete snapshot.
         let complete_work = dir.join("work-complete");
-        let complete_bank = load_bank(complete.path(), &genesis_config, &complete_work).unwrap();
+        let complete_bank =
+            load_bank(complete.path(), &genesis_config, &complete_work, None).unwrap();
         let on_complete = replay_blocks(
             complete_bank,
             &genesis_config,
@@ -206,15 +208,26 @@ mod tests {
         // Our side: trim the snapshot, load it, replay the same block.
         let mini = trim_snapshot(&complete, &unneeded, &dir.join("mini"));
         let mini_work = dir.join("work-mini");
-        let mini_bank = load_bank(&mini, &genesis_config, &mini_work).unwrap();
+        let writes = Arc::new(crate::replay::WriteRecorder::new(1));
+        let mini_bank =
+            load_bank(&mini, &genesis_config, &mini_work, Some(writes.clone())).unwrap();
         assert!(
             unneeded
                 .iter()
                 .all(|key| mini_bank.get_account(key).is_none())
         );
+        // Before running, the only account the block touches that we don't
+        // hold is the one it creates.
+        let not_held = crate::replay::accounts_not_held(&mini_bank, &[shreds.clone()]).unwrap();
+        assert_eq!(not_held[&2], std::collections::HashSet::from([recipient]));
+
         let on_mini = replay_blocks(mini_bank, &genesis_config, vec![shreds], &mini_work).unwrap();
 
         assert_eq!(on_mini, on_complete);
+        // Agave reported the block's writes: the new account, and the leader its fee went to.
+        let written = writes.written();
+        assert!(written.contains(&recipient));
+        assert!(written.contains(&leaders.slot_leader_at(2, Some(&bank1)).unwrap().id));
         fs::remove_dir_all(dir).unwrap();
     }
 }

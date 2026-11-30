@@ -14,14 +14,17 @@ use std::{
     fmt,
 };
 
-use agave_feature_set::FEATURE_NAMES;
+use agave_feature_set::{FEATURE_NAMES, replace_spl_token_with_p_token};
 use agave_reserved_account_keys::ReservedAccountKeys;
+use agave_votor_messages::migration::GENESIS_CERTIFICATE_ACCOUNT;
 use solana_address_lookup_table_interface::state::AddressLookupTable;
+use solana_builtins::BUILTINS;
 use solana_entry::entry::Entry;
 use solana_message::{VersionedMessage, v0};
 use solana_pubkey::Pubkey;
 use solana_runtime::static_ids::STATIC_IDS;
 use solana_sdk_ids::address_lookup_table;
+use solana_sdk_ids::incinerator;
 
 use super::{AccountSet, Run, StoredAccount};
 
@@ -70,7 +73,62 @@ fn runtime_keys() -> impl Iterator<Item = Pubkey> {
     let reserved = ReservedAccountKeys::all_keys_iter();
     // The token programs and the native mint.
     let token = STATIC_IDS.iter();
-    features.chain(reserved).chain(token).copied()
+    features
+        .chain(reserved)
+        .chain(token)
+        .copied()
+        .chain(alpenglow_accounts())
+        .chain(other_runtime_accounts())
+}
+
+/// Other accounts the runtime reads by a fixed address, found by searching
+/// Agave's code. Like the Alpenglow ones, no transaction names them.
+fn other_runtime_accounts() -> impl Iterator<Item = Pubkey> {
+    // Fees that are burned are added to this account.
+    let incinerator = incinerator::ID;
+    // When a feature turns a builtin program into an ordinary one, the runtime
+    // reads the new program from a buffer at a fixed address. This only
+    // happens on the slot the feature switches on, but if a run crosses it,
+    // the buffer must be there.
+    let migration_buffers = BUILTINS
+        .iter()
+        .flat_map(|builtin| {
+            let buffer = builtin
+                .core_bpf_migration_config
+                .as_ref()
+                .map(|config| config.source_buffer_address);
+            [Some(builtin.program_id), buffer]
+        })
+        .flatten();
+    let token_buffer = replace_spl_token_with_p_token::PTOKEN_PROGRAM_BUFFER;
+    [incinerator, token_buffer]
+        .into_iter()
+        .chain(migration_buffers)
+}
+
+/// Accounts Alpenglow keeps at fixed addresses. The runtime reads them on its
+/// own, so no transaction names them, and they are on none of the lists above.
+/// Without them Agave gets the chain's state wrong and refuses the blocks.
+///
+/// Agave does not make these addresses public, except the first. They are
+/// worked out here the same way Agave does: from a word, under the Alpenglow
+/// feature's address. If Agave adds another, it has to be added here too.
+///
+/// Checked against Agave 4.4.2: these are every address it works out under
+/// the Alpenglow feature, in any of its crates.
+fn alpenglow_accounts() -> impl Iterator<Item = Pubkey> {
+    const SEEDS: [&[u8]; 3] = [
+        // The chain's clock, in nanoseconds.
+        b"alpenclock",
+        b"reward_epoch_delegated_stakes",
+        b"vote_reward_account",
+    ];
+    // Tells Agave the chain has finished moving to Alpenglow.
+    let genesis_certificate = *GENESIS_CERTIFICATE_ACCOUNT;
+    let derived = SEEDS
+        .into_iter()
+        .map(|seed| Pubkey::find_program_address(&[seed], &agave_feature_set::alpenglow::id()).0);
+    std::iter::once(genesis_certificate).chain(derived)
 }
 
 /// The account keys one block's transactions list.
@@ -164,11 +222,22 @@ pub fn is_key_source(account: &StoredAccount) -> bool {
 
 /// Work out every pending key, using the lookup tables kept from the snapshot.
 pub fn resolve_pending(pending: &PendingKeys, accounts: &AccountSet) -> Resolved {
+    resolve_pending_with(pending, |key| {
+        accounts.get(key).map(|account| account.data.clone())
+    })
+}
+
+/// The same, reading each table's data through `table_data`.
+pub fn resolve_pending_with(
+    pending: &PendingKeys,
+    table_data: impl Fn(&Pubkey) -> Option<Vec<u8>>,
+) -> Resolved {
     let mut resolved = Resolved::default();
     for (table_key, entries) in &pending.tables {
-        let table = accounts
-            .get(table_key)
-            .and_then(|account| AddressLookupTable::deserialize(&account.data).ok());
+        let data = table_data(table_key);
+        let table = data
+            .as_deref()
+            .and_then(|data| AddressLookupTable::deserialize(data).ok());
         let Some(table) = table else {
             // We don't hold the table, or can't read it. All its entries are lost.
             resolved.unresolved += entries.len();
@@ -291,6 +360,16 @@ mod key_list_tests {
         assert_eq!(list.transaction_keys, 0);
         assert!(list.keys.len() > 100);
         assert_eq!(list.keys, KeyList::runtime_only().keys);
+        assert!(list.keys.contains(&*GENESIS_CERTIFICATE_ACCOUNT));
+        // The clock account. Its address is the one Agave works out.
+        let clock =
+            Pubkey::find_program_address(&[b"alpenclock"], &agave_feature_set::alpenglow::id()).0;
+        assert!(list.keys.contains(&clock));
+        assert!(list.keys.contains(&incinerator::ID));
+        assert!(
+            list.keys
+                .contains(&replace_spl_token_with_p_token::PTOKEN_PROGRAM_BUFFER)
+        );
     }
 }
 

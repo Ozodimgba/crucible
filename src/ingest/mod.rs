@@ -30,11 +30,14 @@ pub use self::{
     accounts::{AccountSet, Count, FilterTally, Keep, KeptAccount, keep},
     archive::{ArchiveSummary, StoredAccount, read_archive},
     assembler::{IncompleteBlock, IncompleteSet, RecoveryFailed},
-    block::{Block, BlockIngest, DeshredError, DeshredFailed, IngestError, Inserted},
-    keys::{BlockKeys, KeyList, PendingKeys, Resolved, resolve_pending},
+    block::{
+        Block, BlockIngest, DeshredError, DeshredFailed, IngestError, Inserted, footer_bank_hash,
+        read_entries,
+    },
+    keys::{BlockKeys, KeyList, PendingKeys, Resolved, resolve_pending, resolve_pending_with},
     output::{
-        ListedBlock, read_block_shreds, read_run_list, save_snapshot_file, write_run,
-        write_snapshot_archive,
+        ListedBlock, append_accounts, held_keys, read_block_shreds, read_run_list,
+        save_snapshot_file, snapshot_name, write_run, write_snapshot_archive,
     },
     recover::RecoverError,
     repair::{Reply, Want, read_reply, request as repair_request},

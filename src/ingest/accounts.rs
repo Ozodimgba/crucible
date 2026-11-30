@@ -110,6 +110,29 @@ impl KeptAccount {
     }
 }
 
+/// The validator a vote account votes for. `None` if it is not a vote account.
+///
+/// The runtime pays each block's fees to its leader, the validator. That
+/// account is named by no transaction, so it is only found through its vote
+/// account. Every version of a vote account starts with a 4-byte version
+/// number, then the validator's key.
+pub fn vote_identity(owner: &Pubkey, data: &[u8]) -> Option<Pubkey> {
+    if *owner != vote::ID {
+        return None;
+    }
+    let key = Pubkey::new_from_array(data.get(4..36)?.try_into().ok()?);
+    (key != Pubkey::default()).then_some(key)
+}
+
+impl AccountSet {
+    /// The validators the kept vote accounts vote for.
+    pub fn vote_identities(&self) -> HashSet<Pubkey> {
+        self.accounts()
+            .filter_map(|(_, account)| vote_identity(&account.owner, &account.data))
+            .collect()
+    }
+}
+
 /// The newest thing we know about one key.
 struct Entry {
     /// The slot this copy was written in.
@@ -374,6 +397,20 @@ mod account_set_tests {
         }
         assert!(set.is_empty());
         assert_eq!(set.closed(), 0);
+    }
+
+    #[test]
+    fn finds_the_validator_a_vote_account_votes_for() {
+        let validator = Pubkey::new_unique();
+        let mut data = vec![0u8; 100];
+        data[..4].copy_from_slice(&2u32.to_le_bytes());
+        data[4..36].copy_from_slice(validator.as_ref());
+
+        assert_eq!(vote_identity(&vote::ID, &data), Some(validator));
+        // Not a vote account, or one with no validator yet.
+        assert_eq!(vote_identity(&Pubkey::new_unique(), &data), None);
+        assert_eq!(vote_identity(&vote::ID, &[0u8; 100]), None);
+        assert_eq!(vote_identity(&vote::ID, &[0u8; 8]), None);
     }
 
     #[test]

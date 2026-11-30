@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Read,
     net::{IpAddr, SocketAddr, TcpStream, UdpSocket},
     path::Path,
@@ -19,18 +19,23 @@ use chainsmoker::{
     shred::spawn_shred_receiver,
 };
 use crucible::ingest::{
-    AccountSet, BlockIngest, Count, Download, FilterTally, KeyList, PendingKeys, Run, RunCollector,
-    SnapshotArchive, SnapshotOffer, StoredAccount, Want,
+    AccountSet, BlockIngest, Count, DeshredError, Download, FilterTally, KeyList, PendingKeys, Run,
+    RunCollector, SnapshotArchive, SnapshotOffer, StoredAccount, Want, append_accounts,
     chainsmoker::{IngestEvent, IngestPlugin, repair_peers, snapshot_offers},
-    download, keep, read_archive, read_block_shreds, read_run_list, resolve_pending,
-    save_snapshot_file, write_run, write_snapshot_archive,
+    download, footer_bank_hash, held_keys, keep, read_archive, read_block_shreds, read_run_list,
+    resolve_pending, save_snapshot_file, snapshot_name, write_run, write_snapshot_archive,
 };
 
-use crucible::replay::{GENESIS_ARCHIVE, find_snapshot, load_bank, load_genesis, replay_blocks};
+use crucible::replay::{
+    GENESIS_ARCHIVE, WriteRecorder, accounts_not_held, find_snapshot, load_bank, load_genesis,
+    replay_blocks,
+};
 
 use crate::repair_io::Repair;
 
 mod repair_io;
+
+use solana_pubkey::Pubkey;
 
 const USAGE: &str = "usage:
   crucible <bind-ip> [mainnet|testnet] [run-length]
@@ -39,6 +44,10 @@ const USAGE: &str = "usage:
   crucible replay <folder>
       Load the mini snapshot in a folder the first command wrote, and
       replay its blocks through Agave. Needs no network.
+  crucible add-accounts <folder> <archive> [archive...]
+      Add the runtime accounts and validator accounts a folder is missing,
+      reading only the given snapshot archives (addresses or files). For
+      when what ingest keeps grew after the folder was made.
   crucible read-snapshot <url> [url...]
       Stream snapshot archives and report what would be kept from them.
   Put --max-mb <megabytes> anywhere to stop each download early.
@@ -61,6 +70,11 @@ const PEER_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
 /// How often to ask gossip again which peers answer repair requests.
 const REPAIR_PEERS_REFRESH: Duration = Duration::from_secs(5);
 const MEGABYTE: u64 = 1_000_000;
+/// Where replay lists accounts the blocks touch that the mini snapshot does not hold.
+const NOT_HELD: &str = "not-held.txt";
+/// To time a peer, read this much of its download, or for this long, whichever comes first.
+const SPEED_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
+const SPEED_SAMPLE_TIME: Duration = Duration::from_secs(4);
 /// Where results are written, unless the command line says otherwise.
 const DEFAULT_OUT_DIR: &str = "crucible-out";
 
@@ -85,6 +99,7 @@ fn main() -> Result<(), MainError> {
         } => run_live(bind_ip, network, run_length, limit, Path::new(&out)),
         Command::ReadSnapshot { urls } => read_snapshot(&urls, limit),
         Command::Replay { dir } => replay(Path::new(&dir)),
+        Command::AddAccounts { dir, sources } => add_accounts(Path::new(&dir), &sources, limit),
     }
 }
 
@@ -101,6 +116,12 @@ enum Command {
         /// A folder ingest wrote.
         dir: String,
     },
+    AddAccounts {
+        /// A folder ingest wrote.
+        dir: String,
+        /// The snapshot's archives: addresses on a peer, or files of ours.
+        sources: Vec<String>,
+    },
 }
 
 impl Command {
@@ -108,6 +129,14 @@ impl Command {
     fn parse(args: Vec<String>) -> Result<Self, MainError> {
         let mut args = args.into_iter();
         let first = args.next().ok_or(USAGE)?;
+        if first == "add-accounts" {
+            let dir = args.next().ok_or(USAGE)?;
+            let sources: Vec<String> = args.collect();
+            if sources.is_empty() {
+                return Err(USAGE.into());
+            }
+            return Ok(Self::AddAccounts { dir, sources });
+        }
         if first == "replay" {
             let dir = args.next().ok_or(USAGE)?;
             return Ok(Self::Replay { dir });
@@ -341,17 +370,30 @@ fn ingest_snapshot(
     } = snapshot;
 
     // Pass one: keep what the filter wants.
+    std::fs::create_dir_all(&dir)?;
     let mut tally = FilterTally::default();
     let mut kept = AccountSet::default();
     let mut first = Some(first);
-    for url in &urls {
+    // Where pass two reads each archive from. Normally the same addresses.
+    let mut pass_two_sources = urls.clone();
+    for (position, url) in urls.iter().enumerate() {
         // The first archive is already open. The others are opened as we get to them.
         // It is also the one taken at the snapshot slot, so its own files
         // (the bank's state and hash) are the ones to save.
-        let (archive, save_files_to) = match first.take() {
+        let (mut archive, save_files_to) = match first.take() {
             Some(archive) => (archive, Some(dir.as_path())),
             None => (download(url)?, None),
         };
+        // A peer deletes an incremental archive within minutes, long before
+        // pass two gets to it. It is small, so keep a copy as it streams by.
+        if position == 0 && urls.len() > 1 {
+            let copy = dir.join("incremental.tar.zst");
+            archive.bytes = Box::new(CopyTo {
+                inner: archive.bytes,
+                file: std::fs::File::create(&copy)?,
+            });
+            pass_two_sources[0] = copy.display().to_string();
+        }
         read_one_archive(url, archive, limit, save_files_to, |slot, account| {
             let reason = keep(&account, &key_list.keys);
             tally.add(&account, reason);
@@ -369,7 +411,10 @@ fn ingest_snapshot(
         key_list.keys.len()
     );
 
-    fetch_pending_accounts(&key_list.pending, &urls, limit, &mut kept)?;
+    // If pass two fails, what pass one kept is still worth writing out.
+    if let Err(e) = fetch_learned_accounts(&key_list.pending, &pass_two_sources, limit, &mut kept) {
+        println!("pass two failed, continuing without it: {e}");
+    }
 
     write_run(&dir, run, &kept)?;
     println!(
@@ -413,16 +458,75 @@ fn save_genesis(url: &str, dir: &Path) -> Result<(), MainError> {
     Ok(())
 }
 
+/// Add the accounts the runtime always needs, and the validators its vote
+/// accounts vote for, that a folder does not hold yet. Then pack its mini
+/// snapshot again. The blocks are left as they are.
+fn add_accounts(dir: &Path, sources: &[String], limit: u64) -> Result<(), MainError> {
+    let (held, validators) = held_keys(dir)?;
+    let mut wanted = KeyList::runtime_only().keys;
+    wanted.extend(validators);
+    // Accounts a replay found the blocks touch that the mini snapshot does not
+    // hold. An older replay wrote its list under another name.
+    for name in [NOT_HELD, "written-not-held.txt"] {
+        if let Ok(listed) = std::fs::read_to_string(dir.join(name)) {
+            for line in listed.lines().filter(|line| !line.is_empty()) {
+                wanted.insert(line.parse()?);
+            }
+        }
+    }
+    wanted.retain(|key| !held.contains(key));
+    println!("{} accounts to look for", wanted.len());
+
+    let mut found = AccountSet::default();
+    for source in sources {
+        read_one_archive(
+            source,
+            open_archive(source)?,
+            limit,
+            None,
+            |slot, account| {
+                if wanted.contains(&account.key) {
+                    found.offer(slot, &account, true);
+                }
+            },
+        )?;
+    }
+    for (key, _) in found.accounts() {
+        println!("  found {key}");
+    }
+    // Most runtime keys are feature flags that were never switched on, so most
+    // of them are not on chain at all. That is expected.
+    println!("found {} of {}", found.len(), wanted.len());
+    if found.is_empty() {
+        return Ok(());
+    }
+
+    append_accounts(dir, &found)?;
+    let snapshot = find_snapshot(dir)?;
+    let name =
+        snapshot_name(&snapshot).ok_or("the mini snapshot's file name is not as expected")?;
+    let snapshot = write_snapshot_archive(dir, name)?;
+    println!("mini snapshot: {}", snapshot.display());
+    Ok(())
+}
+
 /// Load a run's mini snapshot into an Agave bank and replay its blocks.
 /// `dir` is a folder ingest wrote. Nothing here uses the network.
 fn replay(dir: &Path) -> Result<(), MainError> {
     let genesis = load_genesis(dir)?;
     let snapshot = find_snapshot(dir)?;
+    // Agave's working files from an earlier replay would get in the way. Only
+    // replay writes here, so it is safe to clear.
     let work_dir = dir.join("work");
+    if work_dir.exists() {
+        std::fs::remove_dir_all(&work_dir)?;
+    }
 
     println!("loading {}", snapshot.display());
     let started = Instant::now();
-    let bank = load_bank(&snapshot, &genesis, &work_dir)?;
+    let (snapshot_slot, blocks) = read_run_list(dir)?;
+    let writes = Arc::new(WriteRecorder::new(snapshot_slot));
+    let bank = load_bank(&snapshot, &genesis, &work_dir, Some(writes.clone()))?;
     println!(
         "loaded in {:?}: bank at slot {}, bank hash {}",
         started.elapsed(),
@@ -430,17 +534,32 @@ fn replay(dir: &Path) -> Result<(), MainError> {
         bank.hash()
     );
 
-    let (_snapshot_slot, blocks) = read_run_list(dir)?;
-    let shreds: Result<Vec<_>, _> = blocks
+    let shreds: Vec<_> = blocks
         .iter()
         .map(|block| read_block_shreds(dir, block.slot))
-        .collect();
+        .collect::<Result<_, _>>()?;
+
+    // Before running anything, note every account any block will touch that the
+    // mini snapshot does not hold. Replay stops at the first bad block, so this
+    // is the only way to see what all of them need in one go. It is only shown
+    // if a block fails: on a good run these are just accounts the blocks create.
+    let not_held = accounts_not_held(&bank, &shreds)?;
+
+    // The chain's own bank hash for each block. On Alpenglow the leader puts it
+    // in the block's footer. Before Alpenglow it came from votes in later blocks.
+    let chain_hashes = shreds
+        .iter()
+        .zip(&blocks)
+        .map(|(shreds, listed)| Ok(footer_bank_hash(shreds)?.or(listed.bank_hash)))
+        .collect::<Result<Vec<_>, DeshredError>>()
+        // The shred error can't cross threads, so its text is carried instead.
+        .map_err(|e| e.to_string())?;
+
     let started = Instant::now();
-    let replayed = replay_blocks(bank, &genesis, shreds?, &work_dir)?;
+    let replayed = replay_blocks(bank, &genesis, shreds, &work_dir)?;
     let mut matched = 0;
-    for (block, listed) in replayed.iter().zip(&blocks) {
-        // The real chain's hash comes from the votes ingest saw in the run.
-        let verdict = match listed.bank_hash {
+    for (block, chain_hash) in replayed.iter().zip(&chain_hashes) {
+        let verdict = match *chain_hash {
             Some(real) if real == block.bank_hash => {
                 matched += 1;
                 "matches the chain".to_string()
@@ -453,11 +572,47 @@ fn replay(dir: &Path) -> Result<(), MainError> {
             block.slot, block.transactions, block.bank_hash
         );
     }
+    // Agave stops at a block whose hash differs, so the rest are not replayed.
+    for listed in &blocks[replayed.len()..] {
+        println!("slot {}: not replayed", listed.slot);
+    }
     println!(
         "replayed {} of {} blocks in {:?}. {matched} match the chain.",
         replayed.len(),
         blocks.len(),
         started.elapsed()
+    );
+
+    if matched == blocks.len() {
+        return Ok(());
+    }
+
+    // A block failed. Add what Agave reported writing to the list from before,
+    // to catch anything that missed. Every one of these either is created by the
+    // blocks, or is missing and broke a bank hash. add-accounts reads the
+    // snapshot to tell which.
+    for (slot, keys) in &not_held {
+        println!(
+            "slot {slot}: touches {} accounts the mini snapshot does not hold",
+            keys.len()
+        );
+    }
+    let (held, _) = held_keys(dir)?;
+    let mut to_check: HashSet<Pubkey> = not_held.into_values().flatten().collect();
+    to_check.extend(
+        writes
+            .written()
+            .into_iter()
+            .filter(|key| !held.contains(key)),
+    );
+    let mut lines: Vec<String> = to_check.iter().map(ToString::to_string).collect();
+    lines.sort();
+    std::fs::write(dir.join(NOT_HELD), lines.join("\n"))?;
+    println!(
+        "{} accounts touched by the blocks are not in the mini snapshot. Listed in {}, \
+         and add-accounts checks each against the snapshot.",
+        lines.len(),
+        dir.join(NOT_HELD).display()
     );
     Ok(())
 }
@@ -474,54 +629,102 @@ struct OpenSnapshot {
     first: Download,
 }
 
-/// Find a peer that answers, and start downloading from it.
+/// Start downloading from the fastest peer that answers.
 ///
-/// Most peers that offer a snapshot keep the port closed, so we try each in turn.
+/// Most peers that offer a snapshot keep the port closed, and the open ones
+/// differ a lot in speed. So each open one is timed on a short piece of the
+/// download, and the fastest is kept. The piece already read is not wasted:
+/// it is put back in front of the rest of that peer's download.
 /// The newest archive comes first, because peers delete those soonest.
 fn open_snapshot(offers: &[SnapshotOffer]) -> Option<OpenSnapshot> {
-    offers.iter().find_map(|offer| {
+    let mut fastest: Option<(f64, OpenSnapshot)> = None;
+    for offer in offers {
         let urls: Vec<String> = offer
             .incremental_url()
             .into_iter()
             .chain([offer.full_url()])
             .collect();
-        match download(&urls[0]) {
-            Ok(first) => Some(OpenSnapshot {
+        let mut first = match download(&urls[0]) {
+            Ok(first) => first,
+            Err(e) => {
+                println!("  {e}");
+                continue;
+            }
+        };
+        let (sample, speed) = match time_download(&mut first.bytes) {
+            Ok(timed) => timed,
+            Err(e) => {
+                println!("  {}: {e}", offer.rpc);
+                continue;
+            }
+        };
+        println!(
+            "  {} answers at {:.0} MB/s",
+            offer.rpc,
+            speed / MEGABYTE as f64
+        );
+        let rest = std::mem::replace(&mut first.bytes, Box::new(std::io::empty()));
+        first.bytes = Box::new(std::io::Cursor::new(sample).chain(rest));
+        if fastest.as_ref().is_none_or(|(best, _)| speed > *best) {
+            let snapshot = OpenSnapshot {
                 newest: offer.newest(),
                 genesis_url: offer.genesis_url(),
                 urls,
                 first,
-            }),
-            Err(e) => {
-                println!("  {e}");
-                None
-            }
+            };
+            fastest = Some((speed, snapshot));
         }
-    })
+    }
+    let (speed, snapshot) = fastest?;
+    println!(
+        "  using the fastest, at {:.0} MB/s",
+        speed / MEGABYTE as f64
+    );
+    Some(snapshot)
 }
 
-/// Pass two: fetch the accounts that pending keys turned out to mean.
+/// Read the start of a download to see how fast it comes in.
+/// Returns what was read, and the speed in bytes a second.
+fn time_download(bytes: &mut dyn Read) -> std::io::Result<(Vec<u8>, f64)> {
+    let started = Instant::now();
+    let mut sample = Vec::with_capacity(SPEED_SAMPLE_BYTES);
+    let mut buffer = vec![0u8; 64 * 1024];
+    while sample.len() < SPEED_SAMPLE_BYTES && started.elapsed() < SPEED_SAMPLE_TIME {
+        let count = bytes.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        sample.extend_from_slice(&buffer[..count]);
+    }
+    let seconds = started.elapsed().as_secs_f64().max(0.001);
+    let speed = sample.len() as f64 / seconds;
+    Ok((sample, speed))
+}
+
+/// Pass two: fetch accounts we only learned we need from what pass one kept.
 ///
-/// A pending key is only known after pass one has read the account it is
-/// written in, and by then its own account may have streamed past. So the
-/// archives are read once more, this time for those accounts only.
-///
-/// This exists only because some transactions name keys indirectly. If no
-/// version does that any more, delete this function and the one call to it.
-fn fetch_pending_accounts(
+/// By the time pass one has read the account that names them, their own
+/// account may have streamed past. So the archives are read once more, this
+/// time for those accounts only. There are two kinds:
+/// - the validators the kept vote accounts vote for. The runtime pays each
+///   block's fees to its leader, and no transaction names the leader.
+/// - keys transactions name indirectly, through lookup tables. If no
+///   transaction version does that any more, delete that one line below.
+fn fetch_learned_accounts(
     pending: &PendingKeys,
-    urls: &[String],
+    sources: &[String],
     limit: u64,
     kept: &mut AccountSet,
 ) -> Result<(), MainError> {
-    if pending.is_empty() {
-        return Ok(());
-    }
+    let mut wanted = kept.vote_identities();
+    let validators = wanted.len();
+    // Keys named through lookup tables.
     let resolved = resolve_pending(pending, kept);
-    let mut wanted = resolved.keys;
+    wanted.extend(resolved.keys);
     wanted.retain(|key| kept.get(key).is_none());
     println!(
-        "pending keys: {} could not be worked out. {} accounts still to fetch.",
+        "pass two: {validators} validators, plus lookup table keys ({} could not be worked \
+         out). {} accounts still to fetch.",
         resolved.unresolved,
         wanted.len()
     );
@@ -529,14 +732,20 @@ fn fetch_pending_accounts(
         return Ok(());
     }
 
-    for url in urls {
-        read_one_archive(url, download(url)?, limit, None, |slot, account| {
-            // Only the wanted accounts are offered. Everything else was
-            // settled in pass one and must be left as it is.
-            if wanted.contains(&account.key) {
-                kept.offer(slot, &account, true);
-            }
-        })?;
+    for source in sources {
+        read_one_archive(
+            source,
+            open_archive(source)?,
+            limit,
+            None,
+            |slot, account| {
+                // Only the wanted accounts are offered. Everything else was
+                // settled in pass one and must be left as it is.
+                if wanted.contains(&account.key) {
+                    kept.offer(slot, &account, true);
+                }
+            },
+        )?;
     }
     println!(
         "pass two fetched {} of {} accounts",
@@ -544,6 +753,32 @@ fn fetch_pending_accounts(
         wanted.len()
     );
     Ok(())
+}
+
+/// Open an archive that is either on a peer or in a file of ours.
+fn open_archive(source: &str) -> Result<Download, MainError> {
+    if source.starts_with("http") {
+        return Ok(download(source)?);
+    }
+    let file = std::fs::File::open(source)?;
+    Ok(Download {
+        size: Some(file.metadata()?.len()),
+        bytes: Box::new(file),
+    })
+}
+
+/// Passes a download through, and writes a copy of it to a file.
+struct CopyTo {
+    inner: Box<dyn Read + Send>,
+    file: std::fs::File,
+}
+
+impl Read for CopyTo {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        std::io::Write::write_all(&mut self.file, &buffer[..count])?;
+        Ok(count)
+    }
 }
 
 /// Stream snapshot archives given by address, with only the runtime's keys as the key list.

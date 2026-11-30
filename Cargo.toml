@@ -24,12 +24,15 @@ agave-logger = { version = "4.4.2", features = ["agave-unstable-api"], optional 
 chainsmoker = { git = "https://github.com/Ozodimgba/chainsmoker", branch = "v.1.0.0-transition", optional = true }
 log = "0.4"
 agave-feature-set = { version = "4.4.2", features = ["agave-unstable-api"] }
+agave-votor-messages = { version = "4.4.2", features = ["agave-unstable-api"] }
 agave-snapshots = { version = "4.4.2", features = ["agave-unstable-api"] }
 agave-reserved-account-keys = { version = "4.4.2", features = ["agave-unstable-api"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking"] }
 reed-solomon-erasure = { version = "6.0.0", features = ["simd-accel"] }
 solana-address-lookup-table-interface = { version = "4.0", features = ["bytemuck", "wincode"] }
+solana-account = "5.4"
 solana-accounts-db = { version = "4.4.2", features = ["agave-unstable-api"] }
+solana-builtins = { version = "4.4.2", features = ["agave-unstable-api"] }
 solana-entry = { version = "4.4.2", features = ["agave-unstable-api"] }
 solana-genesis-config = "5.0"
 solana-gossip = { version = "4.4.2", features = ["agave-unstable-api"] }
@@ -38,6 +41,7 @@ solana-pubkey = "4.3"
 solana-runtime = { version = "4.4.2", features = ["agave-unstable-api"] }
 solana-sdk-ids = "3.1"
 solana-sha256-hasher = "3.1"
+solana-transaction = { version = "5.0", features = ["blake3"] }
 solana-shred-version = "3.0"
 solana-vote = { version = "4.4.2", features = ["agave-unstable-api"] }
 solana-unified-scheduler-pool = { version = "4.4.2", features = ["agave-unstable-api"] }
@@ -52,10 +56,8 @@ wincode = "0.6"
 zstd = "0.14"
 
 [dev-dependencies]
-solana-account = "5.4"
 solana-runtime = { version = "4.4.2", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-signature = { version = "3.5", features = ["verify"] }
-solana-transaction = "5.0"
 solana-system-transaction = "5.0"
 
 # solana-ledger 4.x does not build with the crates.io rocksdb, so we use Agave's fork.

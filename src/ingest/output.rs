@@ -20,7 +20,15 @@ use std::{
 use solana_hash::Hash;
 use solana_ledger::shred::Shred;
 
-use super::{AccountSet, Run, SnapshotArchive, archive::write_account};
+use std::collections::HashSet;
+
+use solana_pubkey::Pubkey;
+
+use super::{
+    AccountSet, Run, SnapshotArchive,
+    accounts::vote_identity,
+    archive::{AccountFileReader, write_account},
+};
 
 /// What `run.txt` says for a bank hash the run's votes did not tell us.
 const UNKNOWN: &str = "unknown";
@@ -56,6 +64,43 @@ pub fn write_run(dir: &Path, run: &Run, accounts: &AccountSet) -> io::Result<()>
         write_account(&mut file, &account.as_stored(*key))?;
     }
     file.flush()
+}
+
+/// The keys of the accounts a folder already holds, and the validators its
+/// vote accounts vote for.
+pub fn held_keys(dir: &Path) -> io::Result<(HashSet<Pubkey>, HashSet<Pubkey>)> {
+    let file = File::open(dir.join("accounts"))?;
+    let size = file.metadata()?.len();
+    let mut keys = HashSet::new();
+    let mut validators = HashSet::new();
+    AccountFileReader::default().read(io::BufReader::new(file), size, |account| {
+        keys.insert(account.key);
+        validators.extend(vote_identity(&account.owner, account.data));
+    })?;
+    Ok((keys, validators))
+}
+
+/// Add accounts to the end of a folder's accounts. They must not be in it already.
+pub fn append_accounts(dir: &Path, accounts: &AccountSet) -> io::Result<()> {
+    let file = fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("accounts"))?;
+    let mut file = BufWriter::new(file);
+    for (key, account) in accounts.accounts() {
+        write_account(&mut file, &account.as_stored(*key))?;
+    }
+    file.flush()
+}
+
+/// The snapshot slot and hash in a mini snapshot's file name.
+pub fn snapshot_name(path: &Path) -> Option<SnapshotArchive> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name.strip_prefix("snapshot-")?.strip_suffix(".tar.zst")?;
+    let (slot, hash) = rest.split_once('-')?;
+    Some(SnapshotArchive {
+        slot: slot.parse().ok()?,
+        hash: hash.parse().ok()?,
+    })
 }
 
 fn block_path(dir: &Path, slot: u64) -> PathBuf {
@@ -267,6 +312,21 @@ mod tests {
             })
             .unwrap();
         assert_eq!(seen, vec![(key, 9, owner, vec![1, 2, 3, 4, 5])]);
+
+        // Add one more account, and read the keys back.
+        let added = Pubkey::new_unique();
+        let mut more = AccountSet::default();
+        let account = StoredAccount {
+            key: added,
+            lamports: 1,
+            rent_epoch: u64::MAX,
+            owner,
+            executable: false,
+            data: &[7; 13],
+        };
+        more.offer(100, &account, true);
+        append_accounts(&dir, &more).unwrap();
+        assert_eq!(held_keys(&dir).unwrap().0, HashSet::from([key, added]));
         fs::remove_dir_all(dir).unwrap();
     }
 

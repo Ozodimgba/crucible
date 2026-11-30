@@ -5,7 +5,10 @@
 
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
-use solana_entry::{block_component::BlockComponent, entry::Entry};
+use solana_entry::{
+    block_component::{BlockComponent, VersionedBlockFooter, VersionedBlockMarker},
+    entry::Entry,
+};
 use solana_hash::Hash;
 use solana_ledger::shred::{self, Shred, Shredder};
 use solana_sdk_ids::vote;
@@ -160,16 +163,46 @@ fn parent_slot<'a>(data_shreds: impl IntoIterator<Item = &'a Shred>) -> Result<u
 }
 
 /// Read a block's entries. Pass every data shred of its slot, in index order.
-fn read_entries<'a>(
+pub fn read_entries<'a>(
     data_shreds: impl IntoIterator<Item = &'a Shred>,
 ) -> Result<Vec<Entry>, DeshredError> {
     let mut entries = Vec::new();
+    for component in read_components(data_shreds)? {
+        if let BlockComponent::EntryBatch(batch) = component {
+            entries.extend(batch);
+        }
+    }
+    Ok(entries)
+}
+
+/// The bank hash the block's leader put in its footer: what the chain got for
+/// this block. `None` if the block has no footer, as before Alpenglow.
+pub fn footer_bank_hash<'a>(
+    data_shreds: impl IntoIterator<Item = &'a Shred>,
+) -> Result<Option<Hash>, DeshredError> {
+    let footer = read_components(data_shreds)?
+        .into_iter()
+        .find_map(|component| match component {
+            BlockComponent::BlockMarker(VersionedBlockMarker::V1(marker)) => {
+                marker.as_block_footer().cloned()
+            }
+            BlockComponent::EntryBatch(_) => None,
+        });
+    Ok(footer.map(|VersionedBlockFooter::V1(footer)| footer.bank_hash))
+}
+
+/// Read the parts a block is made of, in order: batches of entries, and
+/// markers that carry the block's own information.
+fn read_components<'a>(
+    data_shreds: impl IntoIterator<Item = &'a Shred>,
+) -> Result<Vec<BlockComponent>, DeshredError> {
+    let mut components = Vec::new();
     let mut batch: Vec<&[u8]> = Vec::new();
     for shred in data_shreds {
         batch.push(shred.payload().as_ref());
         // This flag marks the last shred of a batch.
         if shred.data_complete() {
-            entries.extend(read_batch(&batch)?);
+            components.push(read_batch(&batch)?);
             batch.clear();
         }
     }
@@ -177,17 +210,13 @@ fn read_entries<'a>(
     if !batch.is_empty() {
         read_batch(&batch)?;
     }
-    Ok(entries)
+    Ok(components)
 }
 
 /// Join one batch's shreds into bytes and decode them.
-fn read_batch(batch: &[&[u8]]) -> Result<Vec<Entry>, DeshredError> {
+fn read_batch(batch: &[&[u8]]) -> Result<BlockComponent, DeshredError> {
     let bytes = Shredder::deshred(batch.iter().copied())?;
-    Ok(match wincode::deserialize(&bytes)? {
-        BlockComponent::EntryBatch(entries) => entries,
-        // A marker carries block metadata, not transactions.
-        BlockComponent::BlockMarker(_) => Vec::new(),
-    })
+    Ok(wincode::deserialize(&bytes)?)
 }
 
 #[cfg(test)]
@@ -295,6 +324,50 @@ mod read_tests {
             data_shreds.extend(shreds.into_iter().filter(|shred| shred.is_data()));
         }
         data_shreds
+    }
+
+    #[test]
+    fn reads_the_bank_hash_from_the_footer() {
+        let shredder = Shredder::new(SLOT, SLOT - 1, 0, 42).unwrap();
+        let keypair = Keypair::new();
+        let make = |component: &BlockComponent, is_last, next_index| {
+            shredder
+                .make_merkle_shreds_from_component(
+                    &keypair,
+                    component,
+                    is_last,
+                    Hash::new_unique(),
+                    next_index,
+                    next_index,
+                    &ReedSolomonCache::default(),
+                    &mut ProcessShredsStats::default(),
+                )
+                .into_iter()
+                .filter(|shred| shred.is_data())
+                .collect::<Vec<_>>()
+        };
+        // A block on Alpenglow: its entries, then a footer with the bank hash.
+        let made = make_entries(50);
+        let entries = BlockComponent::EntryBatch(made.clone());
+        let mut shreds = make(&entries, false, 0);
+        assert_eq!(footer_bank_hash(&shreds).unwrap(), None);
+
+        let bank_hash = Hash::new_unique();
+        let footer = BlockComponent::BlockMarker(VersionedBlockMarker::from_block_footer(
+            solana_entry::block_component::BlockFooterV1 {
+                bank_hash,
+                block_producer_time_nanos: 1,
+                block_user_agent: Vec::new(),
+                block_final_cert: None,
+                skip_reward_cert: None,
+                notar_reward_cert: None,
+            },
+        ));
+        shreds.extend(make(&footer, true, shreds.len() as u32));
+
+        assert_eq!(footer_bank_hash(&shreds).unwrap(), Some(bank_hash));
+        // The footer carries no transactions.
+        assert!(read_entries(&shreds).unwrap() == made);
     }
 
     #[test]

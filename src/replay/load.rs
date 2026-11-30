@@ -12,7 +12,9 @@ use agave_snapshots::{
     snapshot_archive_info::FullSnapshotArchiveInfo, snapshot_config::SnapshotConfig,
     unpack_genesis_archive,
 };
-use solana_accounts_db::accounts_db::AccountsDbConfig;
+use solana_accounts_db::{
+    accounts_db::AccountsDbConfig, accounts_update_notifier_interface::AccountsUpdateNotifier,
+};
 use solana_genesis_config::GenesisConfig;
 use solana_runtime::{
     bank::Bank, runtime_config::RuntimeConfig, snapshot_bank_utils::bank_from_snapshot_archives,
@@ -78,10 +80,13 @@ pub fn find_snapshot(dir: &Path) -> Result<PathBuf, ReplayError> {
 ///
 /// The bank still carries the original accounts hash from the snapshot, so
 /// the bank hashes replay produces can match the real chain's.
+///
+/// `writes` is told about every account written after the bank is loaded.
 pub fn load_bank(
     snapshot: &Path,
     genesis: &GenesisConfig,
     work_dir: &Path,
+    writes: Option<AccountsUpdateNotifier>,
 ) -> Result<Bank, ReplayError> {
     let accounts_dir = work_dir.join("accounts");
     let bank_snapshots_dir = work_dir.join("bank-snapshots");
@@ -114,7 +119,7 @@ pub fn load_bank(
         false,
         false,
         accounts_db_config,
-        None,
+        writes,
         Arc::new(AtomicBool::new(false)),
     )?;
     Ok(bank)
@@ -214,7 +219,7 @@ pub(crate) mod tests {
         assert!(fs::metadata(&mini).unwrap().len() < fs::metadata(complete.path()).unwrap().len());
 
         // Agave loads the mini snapshot with our settings.
-        let loaded = load_bank(&mini, &genesis_config, &dir.join("work")).unwrap();
+        let loaded = load_bank(&mini, &genesis_config, &dir.join("work"), None).unwrap();
 
         assert_eq!(loaded.slot(), original.slot());
         assert_eq!(loaded.hash(), original.hash());
