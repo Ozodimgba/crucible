@@ -1,0 +1,42 @@
+[package]
+name = "crucible"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[features]
+default = ["chainsmoker"]
+# Get shreds from ChainSmoker. The binary needs this.
+chainsmoker = ["dep:chainsmoker", "dep:async-trait", "dep:tokio", "dep:agave-logger"]
+
+[[bin]]
+name = "crucible"
+required-features = ["chainsmoker"]
+
+[dependencies]
+async-trait = { version = "0.1.89", optional = true }
+agave-logger = { version = "4.4.2", features = ["agave-unstable-api"], optional = true }
+chainsmoker = { git = "https://github.com/Ozodimgba/chainsmoker", branch = "v.1.0.0-transition", optional = true }
+log = "0.4"
+reed-solomon-erasure = { version = "6.0.0", features = ["simd-accel"] }
+solana-entry = { version = "4.4.2", features = ["agave-unstable-api"] }
+solana-hash = "4.6"
+solana-pubkey = "4.3"
+solana-sha256-hasher = "3.1"
+solana-ledger = { version = "4.4.2", features = ["agave-unstable-api"] }
+thiserror = "2.0"
+tokio = { version = "1.47.1", features = ["rt-multi-thread", "sync"], optional = true }
+wincode = "0.6"
+
+[dev-dependencies]
+solana-message = "5.0"
+solana-transaction = "5.0"
+solana-signer = "4.0"
+solana-system-transaction = "5.0"
+solana-keypair = "4.0"
+
+# solana-ledger 4.x does not build with the crates.io rocksdb, so we use Agave's fork.
+# ChainSmoker has the same patch, but a patch in a dependency does not apply to us.
+[patch.crates-io]
+librocksdb-sys = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
+rocksdb = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
