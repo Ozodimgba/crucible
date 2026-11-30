@@ -1418,13 +1418,17 @@ dependencies = [
  "agave-feature-set",
  "agave-logger",
  "agave-reserved-account-keys",
+ "agave-snapshots",
  "async-trait",
  "chainsmoker",
  "log",
  "reed-solomon-erasure",
  "reqwest 0.12.28",
+ "solana-account",
+ "solana-accounts-db",
  "solana-address-lookup-table-interface",
  "solana-entry",
+ "solana-genesis-config",
  "solana-gossip",
  "solana-hash",
  "solana-keypair",
@@ -4937,6 +4941,7 @@ dependencies = [
  "log",
  "modular-bitfield",
  "num_cpus",
+ "qualifier_attr",
  "rand 0.9.5",
  "rayon",
  "semver",
@@ -4950,6 +4955,7 @@ dependencies = [
  "solana-epoch-schedule",
  "solana-fee-calculator",
  "solana-hash",
+ "solana-keypair",
  "solana-lattice-hash",
  "solana-measure",
  "solana-message",
@@ -4958,9 +4964,12 @@ dependencies = [
  "solana-nonce",
  "solana-pubkey 4.4.0",
  "solana-rayon-threadlimit",
+ "solana-rent",
  "solana-reward-info",
  "solana-runtime-transaction",
+ "solana-signer",
  "solana-slot-hashes",
+ "solana-stake-interface",
  "solana-svm-transaction",
  "solana-system-interface",
  "solana-sysvar",
@@ -4968,6 +4977,7 @@ dependencies = [
  "solana-transaction",
  "solana-transaction-context",
  "solana-transaction-error",
+ "solana-vote-program",
  "spl-generic-token",
  "tempfile",
  "thiserror 2.0.21",
@@ -6291,6 +6301,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-program-binaries"
+version = "4.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab8fa01e341b3a9714694523bd5c578003d04fbf830806c33720ad31ebadcfbf"
+dependencies = [
+ "bincode",
+ "solana-account",
+ "solana-loader-v3-interface",
+ "solana-pubkey 4.4.0",
+ "solana-rent",
+ "solana-sdk-ids",
+ "spl-generic-token",
+]
+
+[[package]]
 name = "solana-program-entrypoint"
 version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6346,6 +6371,7 @@ dependencies = [
  "cfg-if",
  "itertools 0.15.0",
  "log",
+ "qualifier_attr",
  "rand 0.9.5",
  "serde",
  "solana-account",
@@ -6359,6 +6385,7 @@ dependencies = [
  "solana-instruction-error 3.1.0",
  "solana-last-restart-slot",
  "solana-loader-v3-interface",
+ "solana-message",
  "solana-program-entrypoint",
  "solana-pubkey 4.4.0",
  "solana-rent",
@@ -6612,6 +6639,7 @@ dependencies = [
  "solana-packet",
  "solana-poh-config",
  "solana-precompile-error",
+ "solana-program-binaries",
  "solana-program-runtime",
  "solana-pubkey 4.4.0",
  "solana-rayon-threadlimit",
@@ -7100,13 +7128,19 @@ version = "4.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c2343902751bfd6648ff1bf20ea5a130b6fbeef9ed3c42970a941a446e95391"
 dependencies = [
+ "agave-feature-set",
  "ahash 0.8.15",
  "bincode",
  "log",
+ "qualifier_attr",
  "serde",
  "solana-account",
+ "solana-address-lookup-table-interface",
  "solana-bpf-loader-program",
  "solana-clock",
+ "solana-compute-budget",
+ "solana-compute-budget-instruction",
+ "solana-compute-budget-program",
  "solana-fee-structure",
  "solana-hash",
  "solana-instruction 4.0.0",
@@ -7117,6 +7151,7 @@ dependencies = [
  "solana-message",
  "solana-nonce",
  "solana-nonce-account",
+ "solana-precompile-error",
  "solana-program-entrypoint",
  "solana-program-pack",
  "solana-program-runtime",
@@ -7124,6 +7159,7 @@ dependencies = [
  "solana-rent",
  "solana-sbpf",
  "solana-sdk-ids",
+ "solana-slot-hashes",
  "solana-svm-callback",
  "solana-svm-feature-set",
  "solana-svm-log-collector",
@@ -7131,7 +7167,9 @@ dependencies = [
  "solana-svm-timings",
  "solana-svm-transaction",
  "solana-svm-type-overrides",
+ "solana-syscalls",
  "solana-system-interface",
+ "solana-system-program",
  "solana-sysvar-id",
  "solana-transaction-context",
  "solana-transaction-error",
@@ -7401,6 +7439,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75f6b08ce721142c706f64d7462f70d61ffb0235a51f5e53b3b5a2d90d985a3b"
 dependencies = [
  "bincode",
+ "qualifier_attr",
  "serde",
  "solana-account",
  "solana-instruction 4.0.0",
@@ -7533,10 +7572,14 @@ version = "4.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df4a942793cbb2e71080a246402ac489a8351633f4e101a4699c1ff8eaf3f673"
 dependencies = [
+ "bincode",
  "log",
+ "qualifier_attr",
+ "rand 0.9.5",
  "serde",
  "solana-account",
  "solana-bincode",
+ "solana-bls-signatures",
  "solana-clock",
  "solana-hash",
  "solana-instruction 4.0.0",

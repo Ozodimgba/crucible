@@ -34,6 +34,11 @@ impl SnapshotOffer {
         self.incremental.unwrap_or(self.full)
     }
 
+    /// Where the peer serves the chain's genesis archive. Replay needs it to load a bank.
+    pub fn genesis_url(&self) -> String {
+        format!("http://{}/genesis.tar.bz2", self.rpc)
+    }
+
     // The file names below assume zstd. That is Agave's default, and gossip
     // does not say which compression a peer uses.
 

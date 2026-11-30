@@ -26,6 +26,8 @@ use crucible::ingest::{
     write_snapshot_archive,
 };
 
+use crucible::replay::{GENESIS_ARCHIVE, find_snapshot, load_bank, load_genesis};
+
 use crate::repair_io::Repair;
 
 mod repair_io;
@@ -34,6 +36,8 @@ const USAGE: &str = "usage:
   crucible <bind-ip> [mainnet|testnet] [run-length]
       Collect a run of blocks that follows a snapshot, then read that
       snapshot and keep the accounts the run needs.
+  crucible replay <folder>
+      Load the mini snapshot in a folder the first command wrote.
   crucible read-snapshot <url> [url...]
       Stream snapshot archives and report what would be kept from them.
   Put --max-mb <megabytes> anywhere to stop each download early.
@@ -79,6 +83,7 @@ fn main() -> Result<(), MainError> {
             run_length,
         } => run_live(bind_ip, network, run_length, limit, Path::new(&out)),
         Command::ReadSnapshot { urls } => read_snapshot(&urls, limit),
+        Command::Replay { dir } => replay(Path::new(&dir)),
     }
 }
 
@@ -91,6 +96,10 @@ enum Command {
     ReadSnapshot {
         urls: Vec<String>,
     },
+    Replay {
+        /// A folder ingest wrote.
+        dir: String,
+    },
 }
 
 impl Command {
@@ -98,6 +107,10 @@ impl Command {
     fn parse(args: Vec<String>) -> Result<Self, MainError> {
         let mut args = args.into_iter();
         let first = args.next().ok_or(USAGE)?;
+        if first == "replay" {
+            let dir = args.next().ok_or(USAGE)?;
+            return Ok(Self::Replay { dir });
+        }
         if first == "read-snapshot" {
             let urls: Vec<String> = args.collect();
             if urls.is_empty() {
@@ -322,6 +335,7 @@ fn ingest_snapshot(
     let OpenSnapshot {
         newest,
         urls,
+        genesis_url,
         first,
     } = snapshot;
 
@@ -365,6 +379,13 @@ fn ingest_snapshot(
     );
     let archive = write_snapshot_archive(&dir, newest)?;
     println!("mini snapshot: {}", archive.display());
+
+    // Replay needs the chain's genesis to load a bank. It is small, and saving
+    // it here means replay never needs the network.
+    match save_genesis(&genesis_url, &dir) {
+        Ok(()) => println!("saved genesis from {genesis_url}"),
+        Err(e) => println!("could not save genesis from {genesis_url}: {e}"),
+    }
     Ok(())
 }
 
@@ -384,12 +405,37 @@ impl PeerCheck {
     }
 }
 
+fn save_genesis(url: &str, dir: &Path) -> Result<(), MainError> {
+    let mut archive = download(url)?;
+    let mut file = std::fs::File::create(dir.join(GENESIS_ARCHIVE))?;
+    std::io::copy(&mut archive.bytes, &mut file)?;
+    Ok(())
+}
+
+/// Load a run's mini snapshot into an Agave bank. `dir` is a folder ingest wrote.
+fn replay(dir: &Path) -> Result<(), MainError> {
+    let genesis = load_genesis(dir)?;
+    let snapshot = find_snapshot(dir)?;
+    println!("loading {}", snapshot.display());
+    let started = Instant::now();
+    let bank = load_bank(&snapshot, &genesis, &dir.join("work"))?;
+    println!(
+        "loaded in {:?}: bank at slot {}, bank hash {}",
+        started.elapsed(),
+        bank.slot(),
+        bank.hash()
+    );
+    Ok(())
+}
+
 /// A snapshot on a peer that answered.
 struct OpenSnapshot {
     /// The archive taken at the snapshot slot.
     newest: SnapshotArchive,
     /// The addresses of the snapshot's archives, newest first.
     urls: Vec<String>,
+    /// Where the same peer serves the chain's genesis archive.
+    genesis_url: String,
     /// The download of the first archive, already started.
     first: Download,
 }
@@ -408,6 +454,7 @@ fn open_snapshot(offers: &[SnapshotOffer]) -> Option<OpenSnapshot> {
         match download(&urls[0]) {
             Ok(first) => Some(OpenSnapshot {
                 newest: offer.newest(),
+                genesis_url: offer.genesis_url(),
                 urls,
                 first,
             }),
