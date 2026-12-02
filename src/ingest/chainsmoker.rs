@@ -1,4 +1,4 @@
-//! Gets shreds from ChainSmoker. Needs the `chainsmoker` feature.
+//! Gets shreds from ChainSmoker.
 
 use std::{
     net::SocketAddr,
@@ -18,53 +18,50 @@ use log::warn;
 use solana_gossip::{cluster_info::ClusterInfo, contact_info::Protocol};
 use solana_pubkey::Pubkey;
 
-use super::{
-    Block, BlockIngest, IncompleteBlock, IngestError, SnapshotArchive, SnapshotOffer, Want,
-};
+use super::{Block, BlockIngest, IncompleteBlock, IngestError, SnapshotOffer, Want};
+use crate::format::folder::SnapshotArchive;
 
-/// How many shreds can wait for the ingest thread before new ones are dropped.
+/// When full, new shreds are dropped.
 const SHRED_QUEUE_CAPACITY: usize = 16_384;
-/// How often the ingest thread works out which shreds to ask peers for.
 const REPAIR_INTERVAL: Duration = Duration::from_millis(100);
-/// How many events can wait to be read before the ingest thread pauses.
+/// When full, the ingest thread pauses.
 const EVENT_QUEUE_CAPACITY: usize = 64;
 
-/// What the plugin reports back.
 #[derive(Debug)]
 pub enum IngestEvent {
-    /// A block is complete.
     Block(Block),
-    /// The chain moved past a slot before its block was complete.
+    /// The chain moved past a block before it was complete.
     Incomplete(IncompleteBlock),
-    /// A set could not be rebuilt, or a complete block could not be read.
+    /// A set could not be rebuilt, or a block could not be read.
     Failed(IngestError),
-    /// Shreds to ask peers for. Send what comes back to ChainSmoker's shred
-    /// channel, like any other shred.
+    /// Shreds to ask peers for.
     Wanted(Vec<Want>),
 }
 
-/// A ChainSmoker plugin that passes every shred to a [`BlockIngest`].
+/// Queues shreds for a [`BlockIngest`] on its own thread.
 ///
-/// ChainSmoker wants `handle_shred` to return quickly, so the plugin only
-/// queues the shred. The ingest work runs on its own thread.
+/// ChainSmoker needs `handle_shred` to return fast.
 pub struct IngestPlugin {
-    /// Held until `start` moves them to the ingest thread.
-    not_started: Option<(BlockIngest, SyncSender<IngestEvent>)>,
-    queue: Option<SyncSender<Arc<Shred>>>,
-    thread: Option<JoinHandle<()>>,
-    /// Shreds dropped because the ingest thread was behind.
+    state: State,
+    /// Dropped because the ingest thread was behind.
     dropped: u64,
 }
 
+enum State {
+    NotStarted(BlockIngest, SyncSender<IngestEvent>),
+    Running {
+        queue: SyncSender<Arc<Shred>>,
+        thread: JoinHandle<()>,
+    },
+    Stopped,
+}
+
 impl IngestPlugin {
-    /// Returns the plugin and the receiver its events arrive on.
-    /// The receiver ends when the plugin is stopped.
+    /// The plugin, and its events. They end when the plugin stops.
     pub fn new(ingest: BlockIngest) -> (Self, Receiver<IngestEvent>) {
         let (events, receiver) = sync_channel(EVENT_QUEUE_CAPACITY);
         let plugin = Self {
-            not_started: Some((ingest, events)),
-            queue: None,
-            thread: None,
+            state: State::NotStarted(ingest, events),
             dropped: 0,
         };
         (plugin, receiver)
@@ -74,26 +71,29 @@ impl IngestPlugin {
 #[async_trait::async_trait]
 impl OutputPlugin for IngestPlugin {
     async fn start(&mut self) -> Result<(), PluginError> {
-        let (ingest, events) = self
-            .not_started
-            .take()
-            .ok_or("ingest plugin started twice")?;
+        let (ingest, events) = match std::mem::replace(&mut self.state, State::Stopped) {
+            State::NotStarted(ingest, events) => (ingest, events),
+            started => {
+                self.state = started;
+                return Err("ingest plugin started twice".into());
+            }
+        };
         let (queue, shreds) = sync_channel(SHRED_QUEUE_CAPACITY);
         let thread = thread::Builder::new()
             .name("crucibleIngest".into())
             .spawn(move || run_ingest(ingest, shreds, events))?;
-        self.queue = Some(queue);
-        self.thread = Some(thread);
+        self.state = State::Running { queue, thread };
         Ok(())
     }
 
     fn handle_shred(&mut self, shred: Arc<Shred>) -> Result<(), PluginError> {
-        let queue = self.queue.as_ref().ok_or("ingest plugin is not started")?;
+        let State::Running { queue, .. } = &self.state else {
+            return Err("ingest plugin is not running".into());
+        };
         match queue.try_send(shred) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
                 self.dropped += 1;
-                // Warn on the first drop, then once every 1000.
                 if self.dropped % 1000 == 1 {
                     warn!("ingest is behind: {} shreds dropped so far", self.dropped);
                 }
@@ -104,9 +104,10 @@ impl OutputPlugin for IngestPlugin {
     }
 
     async fn stop(&mut self) -> Result<(), PluginError> {
-        // Closing the queue lets the thread finish what is queued and exit.
-        self.queue = None;
-        if let Some(thread) = self.thread.take() {
+        if let State::Running { queue, thread } = std::mem::replace(&mut self.state, State::Stopped)
+        {
+            // Closing the queue lets the thread finish and exit.
+            drop(queue);
             thread.join().map_err(|_| "ingest thread panicked")?;
         }
         Ok(())
@@ -117,7 +118,7 @@ impl OutputPlugin for IngestPlugin {
     }
 }
 
-/// The ingest thread. Runs until the shred queue is closed or nobody reads the events.
+/// Runs until the queue closes or nobody reads the events.
 fn run_ingest(
     mut ingest: BlockIngest,
     shreds: Receiver<Arc<Shred>>,
@@ -125,7 +126,7 @@ fn run_ingest(
 ) {
     let mut last_repair = Instant::now();
     loop {
-        // Wake up now and then even with no shreds, so repair keeps going.
+        // Wake up without shreds too, so repair keeps going.
         let shred = match shreds.recv_timeout(REPAIR_INTERVAL) {
             Ok(shred) => Some(shred),
             Err(RecvTimeoutError::Timeout) => None,
@@ -156,14 +157,13 @@ fn run_ingest(
     }
 }
 
-/// A peer that answers repair requests.
 #[derive(Debug, Clone, Copy)]
 pub struct RepairPeer {
     pub id: Pubkey,
     pub address: SocketAddr,
 }
 
-/// The peers in gossip that may hold the shreds of `slot`.
+/// Peers that may hold the shreds of `slot`.
 pub fn repair_peers(cluster_info: &ClusterInfo, slot: u64) -> Vec<RepairPeer> {
     cluster_info
         .repair_peers(slot)
@@ -177,10 +177,9 @@ pub fn repair_peers(cluster_info: &ClusterInfo, slot: u64) -> Vec<RepairPeer> {
         .collect()
 }
 
-/// Every snapshot the peers in gossip offer right now.
+/// Every snapshot peers offer.
 ///
-/// A peer with a full snapshot and two incremental ones gives three offers:
-/// the full one alone, and the full one with each incremental.
+/// Each full snapshot is an offer, and so is each incremental on top of it.
 pub fn snapshot_offers(cluster_info: &ClusterInfo) -> Vec<SnapshotOffer> {
     let mut offers = Vec::new();
     for peer in cluster_info.rpc_peers() {

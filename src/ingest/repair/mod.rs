@@ -1,12 +1,7 @@
-//! Asks peers for shreds we are missing, the way Agave nodes ask each other.
+//! Asks peers for missing shreds, the way Agave nodes do.
 //!
-//! A request is a small signed packet sent to a peer's repair address. The
-//! peer answers on the same socket with the shred, plus 4 bytes we ignore.
-//! The first time, the peer sends a ping instead, and we have to answer it
-//! before it will serve us.
-//!
-//! This file builds and reads the packets. `socket` sends them and reads the
-//! replies, and needs the `chainsmoker` feature.
+//! A request is a small signed packet. A peer first answers with a ping,
+//! and serves us once we answer it. `socket` does the sending.
 
 use solana_gossip::ping_pong::{Ping, Pong};
 use solana_keypair::Keypair;
@@ -19,14 +14,17 @@ mod socket;
 #[cfg(feature = "chainsmoker")]
 pub use socket::Repair;
 
-/// Something we want a peer to send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Want {
-    /// One data shred of a slot.
-    Shred { slot: u64, index: u32 },
-    /// The last data shred of a slot that is at `index` or after it. We ask
-    /// for this when we don't know where the block ends.
-    Highest { slot: u64, index: u32 },
+    Shred {
+        slot: u64,
+        index: u32,
+    },
+    /// The last data shred at or after `index`, for when we don't know the end.
+    Highest {
+        slot: u64,
+        index: u32,
+    },
 }
 
 impl Want {
@@ -37,28 +35,25 @@ impl Want {
     }
 }
 
-// How a request is laid out. All numbers are little endian.
+// A request, all numbers little endian:
 //
 //   [ kind 4 | signature 64 | our key 32 | peer's key 32 | time 8 | nonce 4 | slot 8 | index 8 ]
 //
-// The signature covers everything except itself.
+// The signature covers everything but itself.
 const KIND_SIZE: usize = 4;
 const SIGNATURE_SIZE: usize = 64;
 const REQUEST_SIZE: usize = 160;
-/// The number Agave gives each kind of packet.
+/// Agave's number for each kind of packet.
 const KIND_PONG: u32 = 7;
 const KIND_SHRED: u32 = 8;
 const KIND_HIGHEST: u32 = 9;
-/// A reply that is a ping starts with this number and is exactly this long.
+/// A ping starts with this and is exactly this long.
 const KIND_PING: u32 = 0;
 const PING_SIZE: usize = 132;
-/// A shred reply ends with the request's nonce.
+/// A shred reply ends with the nonce.
 const NONCE_SIZE: usize = 4;
 
-/// Build the packet that asks `peer` for `want`.
-///
-/// `now_ms` is the time in milliseconds since 1970. Peers refuse requests
-/// whose time is far from their own.
+/// Build a request. Peers refuse one whose time is far from theirs.
 pub fn request(keypair: &Keypair, peer: &Pubkey, want: Want, nonce: u32, now_ms: u64) -> Vec<u8> {
     let (kind, slot, index) = match want {
         Want::Shred { slot, index } => (KIND_SHRED, slot, index),
@@ -80,15 +75,14 @@ pub fn request(keypair: &Keypair, peer: &Pubkey, want: Want, nonce: u32, now_ms:
     packet
 }
 
-/// What a peer sent back.
 #[derive(Debug)]
 pub enum Reply {
-    /// The peer wants proof we are there. Send these bytes back to it.
+    /// Send these bytes back to prove we are there.
     Pong(Vec<u8>),
     Shred(Shred),
 }
 
-/// Read a packet a peer sent to our repair socket. `None` if it is neither a ping nor a shred.
+/// `None` if it is neither a ping nor a shred.
 pub fn read_reply(packet: &[u8], keypair: &Keypair) -> Option<Reply> {
     if packet.len() == PING_SIZE && packet[..KIND_SIZE] == KIND_PING.to_le_bytes() {
         let ping: Ping<32> = wincode::deserialize(&packet[KIND_SIZE..]).ok()?;
@@ -131,7 +125,7 @@ mod tests {
         assert_eq!(packet[144..152], 1_000u64.to_le_bytes());
         assert_eq!(packet[152..160], 77u64.to_le_bytes());
 
-        // The peer checks the signature over everything but the signature.
+        // The signature covers everything but itself.
         let signature = Signature::try_from(&packet[4..68]).unwrap();
         let signed = [&packet[..4], &packet[68..]].concat();
         assert!(signature.verify(keypair.pubkey().as_ref(), &signed));

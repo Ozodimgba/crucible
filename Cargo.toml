@@ -6,43 +6,59 @@ license = "Apache-2.0"
 
 [features]
 default = ["chainsmoker"]
+# Make run folders: read shreds and snapshots. Replay does not need it.
+ingest = [
+    "dep:agave-feature-set",
+    "dep:agave-reserved-account-keys",
+    "dep:agave-votor-messages",
+    "dep:reed-solomon-erasure",
+    "dep:reqwest",
+    "dep:solana-builtins",
+    "dep:solana-gossip",
+    "dep:solana-keypair",
+    "dep:solana-sha256-hasher",
+    "dep:solana-signer",
+]
 # Get shreds from ChainSmoker. Only live ingest needs it.
 chainsmoker = [
+    "ingest",
     "dep:chainsmoker",
     "dep:async-trait",
+    "dep:log",
     "dep:tokio",
 ]
 
 [dependencies]
+clap = { version = "4.6", features = ["derive"] }
 async-trait = { version = "0.1.89", optional = true }
 agave-logger = { version = "4.4.2", features = ["agave-unstable-api"] }
 chainsmoker = { git = "https://github.com/Ozodimgba/chainsmoker", branch = "v.1.0.0-transition", optional = true }
-log = "0.4"
-agave-feature-set = { version = "4.4.2", features = ["agave-unstable-api"] }
-agave-votor-messages = { version = "4.4.2", features = ["agave-unstable-api"] }
+log = { version = "0.4", optional = true }
+agave-feature-set = { version = "4.4.2", features = ["agave-unstable-api"], optional = true }
+agave-votor-messages = { version = "4.4.2", features = ["agave-unstable-api"], optional = true }
 agave-snapshots = { version = "4.4.2", features = ["agave-unstable-api"] }
-agave-reserved-account-keys = { version = "4.4.2", features = ["agave-unstable-api"] }
-reqwest = { version = "0.12.28", default-features = false, features = ["blocking"] }
-reed-solomon-erasure = { version = "6.0.0", features = ["simd-accel"] }
+agave-reserved-account-keys = { version = "4.4.2", features = ["agave-unstable-api"], optional = true }
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking"], optional = true }
+reed-solomon-erasure = { version = "6.0.0", features = ["simd-accel"], optional = true }
 solana-address-lookup-table-interface = { version = "4.0", features = ["bytemuck", "wincode"] }
 solana-account = "5.4"
 solana-accounts-db = { version = "4.4.2", features = ["agave-unstable-api"] }
-solana-builtins = { version = "4.4.2", features = ["agave-unstable-api"] }
+solana-builtins = { version = "4.4.2", features = ["agave-unstable-api"], optional = true }
 solana-entry = { version = "4.4.2", features = ["agave-unstable-api"] }
 solana-genesis-config = "5.0"
-solana-gossip = { version = "4.4.2", features = ["agave-unstable-api"] }
+solana-gossip = { version = "4.4.2", features = ["agave-unstable-api"], optional = true }
 solana-hash = "4.6"
 solana-pubkey = "4.3"
 solana-runtime = { version = "4.4.2", features = ["agave-unstable-api"] }
 solana-sdk-ids = "3.1"
-solana-sha256-hasher = "3.1"
+solana-sha256-hasher = { version = "3.1", optional = true }
 solana-transaction = { version = "5.0", features = ["blake3"] }
 solana-shred-version = "3.0"
 solana-unified-scheduler-pool = { version = "4.4.2", features = ["agave-unstable-api"] }
-solana-signer = "4.0"
+solana-signer = { version = "4.0", optional = true }
 tar = "0.4"
 solana-message = "5.0"
-solana-keypair = "4.0"
+solana-keypair = { version = "4.0", optional = true }
 solana-ledger = { version = "4.4.2", features = ["agave-unstable-api"] }
 thiserror = "2.0"
 tokio = { version = "1.47.1", features = ["rt-multi-thread", "sync"], optional = true }
@@ -50,6 +66,8 @@ wincode = "0.6"
 zstd = "0.14"
 
 [dev-dependencies]
+solana-keypair = "4.0"
+solana-signer = "4.0"
 solana-runtime = { version = "4.4.2", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-signature = { version = "3.5", features = ["verify"] }
 solana-system-transaction = "5.0"

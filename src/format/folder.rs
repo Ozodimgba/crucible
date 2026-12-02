@@ -1,0 +1,502 @@
+//! A run's folder on disk.
+//!
+//! - `run.txt`: the snapshot slot, then each block's slot and parent slot.
+//! - `blocks/<slot>.shreds`: a block's data shreds, end to end. All are one size.
+//! - `accounts`: the kept accounts, laid out as in a snapshot.
+//! - `snapshot/`: the snapshot's other files, untouched.
+//! - `snapshot-<slot>-<hash>.tar.zst`: the two above, packed for Agave's loader.
+//! - `genesis.tar.bz2`: the chain's genesis.
+//! - `not-held.txt`: after a failed replay, accounts the mini snapshot lacks.
+//! - `incremental.tar.zst`: ingest's copy of the incremental archive, for pass two.
+//! - `genesis/` and `work/`: what replay unpacks.
+
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io::{self, BufReader, BufWriter, Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
+
+use solana_hash::Hash;
+use solana_ledger::shred::Shred;
+use solana_pubkey::Pubkey;
+
+use crate::format::{
+    account_file::{AccountFileReader, StoredAccount, write_account},
+    block::DATA_SHRED_SIZE,
+};
+
+const RUN_LIST: &str = "run.txt";
+const BLOCKS: &str = "blocks";
+const ACCOUNTS: &str = "accounts";
+const SNAPSHOT_FILES: &str = "snapshot";
+const GENESIS_ARCHIVE: &str = "genesis.tar.bz2";
+const NOT_HELD: &str = "not-held.txt";
+const INCREMENTAL_COPY: &str = "incremental.tar.zst";
+const UNPACKED_GENESIS: &str = "genesis";
+const WORK_DIR: &str = "work";
+
+/// The largest account file Agave accepts.
+const MAX_ACCOUNT_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024;
+
+/// A snapshot's slot, and the hash in its file name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotArchive {
+    pub slot: u64,
+    pub hash: Hash,
+}
+
+impl SnapshotArchive {
+    pub fn file_name(&self) -> String {
+        format!("snapshot-{}-{}.tar.zst", self.slot, self.hash)
+    }
+
+    fn from_file_name(name: &str) -> Option<Self> {
+        let rest = name.strip_prefix("snapshot-")?.strip_suffix(".tar.zst")?;
+        let (slot, hash) = rest.split_once('-')?;
+        Some(Self {
+            slot: slot.parse().ok()?,
+            hash: hash.parse().ok()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListedBlock {
+    pub slot: u64,
+    pub parent_slot: u64,
+}
+
+/// What `run.txt` says.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RunList {
+    pub snapshot_slot: u64,
+    /// Oldest first.
+    pub blocks: Vec<ListedBlock>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunFolder {
+    dir: PathBuf,
+}
+
+impl RunFolder {
+    /// A folder that is already there.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// Make the folder if it is not there yet.
+    pub fn create(dir: impl Into<PathBuf>) -> io::Result<Self> {
+        let folder = Self::new(dir);
+        fs::create_dir_all(&folder.dir)?;
+        Ok(folder)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The snapshot archive in the folder.
+    pub fn snapshot(&self) -> io::Result<SnapshotArchive> {
+        for entry in fs::read_dir(&self.dir)? {
+            let name = entry?.file_name();
+            if let Some(archive) = name.to_str().and_then(SnapshotArchive::from_file_name) {
+                return Ok(archive);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no snapshot archive in {}", self.dir.display()),
+        ))
+    }
+
+    pub fn genesis_archive(&self) -> PathBuf {
+        self.dir.join(GENESIS_ARCHIVE)
+    }
+
+    /// Where replay unpacks the genesis archive.
+    pub fn unpacked_genesis(&self) -> PathBuf {
+        self.dir.join(UNPACKED_GENESIS)
+    }
+
+    /// Where ingest keeps its copy of the incremental archive.
+    pub fn incremental_copy(&self) -> PathBuf {
+        self.dir.join(INCREMENTAL_COPY)
+    }
+
+    /// Where Agave works during a replay, emptied of the last replay's files.
+    pub fn clear_work_dir(&self) -> io::Result<PathBuf> {
+        let work_dir = self.dir.join(WORK_DIR);
+        if work_dir.exists() {
+            fs::remove_dir_all(&work_dir)?;
+        }
+        Ok(work_dir)
+    }
+
+    pub fn write_accounts<'a>(
+        &self,
+        accounts: impl IntoIterator<Item = StoredAccount<'a>>,
+    ) -> io::Result<()> {
+        write_all(File::create(self.dir.join(ACCOUNTS))?, accounts)
+    }
+
+    /// Add accounts that are not in the folder yet.
+    pub fn append_accounts<'a>(
+        &self,
+        accounts: impl IntoIterator<Item = StoredAccount<'a>>,
+    ) -> io::Result<()> {
+        let file = File::options().append(true).open(self.dir.join(ACCOUNTS))?;
+        write_all(file, accounts)
+    }
+
+    pub fn read_accounts(&self, visit: impl FnMut(StoredAccount)) -> io::Result<()> {
+        let file = File::open(self.dir.join(ACCOUNTS))?;
+        let size = file.metadata()?.len();
+        AccountFileReader::default().read(BufReader::new(file), size, visit)?;
+        Ok(())
+    }
+
+    fn block_path(&self, slot: u64) -> PathBuf {
+        self.dir.join(BLOCKS).join(format!("{slot}.shreds"))
+    }
+
+    /// Write the blocks, oldest first, each with its data shreds in order.
+    pub fn write_blocks<'a>(
+        &self,
+        snapshot_slot: u64,
+        blocks: impl IntoIterator<Item = (ListedBlock, &'a [Arc<Shred>])>,
+    ) -> io::Result<()> {
+        fs::create_dir_all(self.dir.join(BLOCKS))?;
+        let mut list = format!("snapshot_slot {snapshot_slot}\n");
+        for (block, shreds) in blocks {
+            let mut file = BufWriter::new(File::create(self.block_path(block.slot))?);
+            for shred in shreds {
+                file.write_all(shred.payload().as_ref())?;
+            }
+            file.flush()?;
+            list.push_str(&format!(
+                "block {} parent {}\n",
+                block.slot, block.parent_slot
+            ));
+        }
+        fs::write(self.dir.join(RUN_LIST), list)
+    }
+
+    pub fn read_run_list(&self) -> io::Result<RunList> {
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "run.txt is not as expected");
+        let text = fs::read_to_string(self.dir.join(RUN_LIST))?;
+        let mut snapshot_slot = None;
+        let mut blocks = Vec::new();
+        for line in text.lines() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            match words[..] {
+                ["snapshot_slot", slot] => snapshot_slot = Some(slot.parse().map_err(|_| bad())?),
+                // Older folders also list a bank hash.
+                ["block", slot, "parent", parent, ..] => blocks.push(ListedBlock {
+                    slot: slot.parse().map_err(|_| bad())?,
+                    parent_slot: parent.parse().map_err(|_| bad())?,
+                }),
+                _ => return Err(bad()),
+            }
+        }
+        Ok(RunList {
+            snapshot_slot: snapshot_slot.ok_or_else(bad)?,
+            blocks,
+        })
+    }
+
+    pub fn read_block_shreds(&self, slot: u64) -> io::Result<Vec<Shred>> {
+        let bytes = fs::read(self.block_path(slot))?;
+        if bytes.len() % DATA_SHRED_SIZE != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("block {slot}'s file is not a whole number of shreds"),
+            ));
+        }
+        bytes
+            .chunks(DATA_SHRED_SIZE)
+            .map(|shred| {
+                // An io error can't carry a shred error, so it carries its text.
+                Shred::new_from_serialized_shred(shred.to_vec())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+            })
+            .collect()
+    }
+
+    /// Pack the accounts and the snapshot's files into an archive Agave can load.
+    ///
+    /// `snapshot` names it. Agave checks that hash against the bank inside.
+    pub fn write_snapshot_archive(&self, snapshot: SnapshotArchive) -> io::Result<PathBuf> {
+        let accounts = self.dir.join(ACCOUNTS);
+        if fs::metadata(&accounts)?.len() > MAX_ACCOUNT_FILE_SIZE {
+            return Err(io::Error::other(
+                "the kept accounts are too big for one account file",
+            ));
+        }
+        let path = self.dir.join(snapshot.file_name());
+        let mut tar = tar::Builder::new(zstd::Encoder::new(File::create(&path)?, 0)?);
+
+        // The order Agave writes them in.
+        let saved = self.dir.join(SNAPSHOT_FILES);
+        tar.append_path_with_name(saved.join("version"), "version")?;
+        tar.append_dir_all("snapshots", saved.join("snapshots"))?;
+        tar.append_dir("accounts", &self.dir)?;
+        // Agave wants one account file per slot. Ours is the snapshot's slot.
+        tar.append_path_with_name(&accounts, format!("accounts/{}.0", snapshot.slot))?;
+
+        tar.into_inner()?.finish()?.flush()?;
+        Ok(path)
+    }
+
+    /// Save one of the snapshot's own files.
+    pub fn save_snapshot_file(&self, path: &str, mut contents: impl Read) -> io::Result<()> {
+        // A peer chose this path. Keep it inside our folder.
+        let path = Path::new(path);
+        if !path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("snapshot file has an unsafe path: {}", path.display()),
+            ));
+        }
+        let target = self.dir.join(SNAPSHOT_FILES).join(path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        io::copy(&mut contents, &mut File::create(target)?)?;
+        Ok(())
+    }
+
+    /// List the accounts a failed replay did not hold. Returns the list's path.
+    pub fn write_not_held(&self, keys: &HashSet<Pubkey>) -> io::Result<PathBuf> {
+        let mut lines: Vec<String> = keys.iter().map(ToString::to_string).collect();
+        lines.sort();
+        let path = self.dir.join(NOT_HELD);
+        fs::write(&path, lines.join("\n"))?;
+        Ok(path)
+    }
+
+    /// The accounts a failed replay listed, if any.
+    pub fn read_not_held(&self) -> io::Result<Vec<Pubkey>> {
+        let text = match fs::read_to_string(self.dir.join(NOT_HELD)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            read => read?,
+        };
+        text.lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                line.parse().map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{NOT_HELD}: {line}: {e}"),
+                    )
+                })
+            })
+            .collect()
+    }
+}
+
+fn write_all<'a>(
+    file: File,
+    accounts: impl IntoIterator<Item = StoredAccount<'a>>,
+) -> io::Result<()> {
+    let mut file = BufWriter::new(file);
+    for account in accounts {
+        write_account(&mut file, &account)?;
+    }
+    file.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use solana_entry::entry::create_ticks;
+    use solana_keypair::Keypair;
+    use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+
+    use super::*;
+
+    fn test_folder(name: &str) -> RunFolder {
+        let dir = std::env::temp_dir().join(format!("crucible-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        RunFolder::create(dir).unwrap()
+    }
+
+    fn data_shreds_of_slot(slot: u64) -> Vec<Arc<Shred>> {
+        Shredder::new(slot, slot - 1, 0, 42)
+            .unwrap()
+            .make_merkle_shreds_from_entries(
+                &Keypair::new(),
+                &create_ticks(64, 1, Hash::new_unique()),
+                true,
+                Hash::new_unique(),
+                0,
+                0,
+                &ReedSolomonCache::default(),
+                &mut ProcessShredsStats::default(),
+            )
+            .into_iter()
+            .filter(|shred| shred.is_data())
+            .map(Arc::new)
+            .collect()
+    }
+
+    #[test]
+    fn what_is_written_can_be_read_back() {
+        let folder = test_folder("write-run");
+        let shreds = data_shreds_of_slot(102);
+        let listed = |slot, parent_slot| ListedBlock { slot, parent_slot };
+        let (key, owner) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let account = StoredAccount {
+            key,
+            lamports: 9,
+            rent_epoch: u64::MAX,
+            owner,
+            executable: false,
+            data: &[1, 2, 3, 4, 5],
+        };
+
+        let blocks = [listed(102, 100), listed(103, 102)];
+        folder
+            .write_blocks(100, blocks.map(|block| (block, &shreds[..])))
+            .unwrap();
+        folder.write_accounts([account]).unwrap();
+
+        assert_eq!(
+            folder.read_run_list().unwrap(),
+            RunList {
+                snapshot_slot: 100,
+                blocks: blocks.to_vec(),
+            }
+        );
+        let read_back = folder.read_block_shreds(102).unwrap();
+        assert_eq!(read_back.len(), shreds.len());
+        assert!(read_back.iter().zip(&shreds).all(|(a, b)| a == b.as_ref()));
+
+        let bytes = fs::read(folder.dir.join(ACCOUNTS)).unwrap();
+        let mut seen = Vec::new();
+        AccountFileReader::default()
+            .read(&bytes[..], bytes.len() as u64, |account| {
+                seen.push((
+                    account.key,
+                    account.lamports,
+                    account.owner,
+                    account.data.to_vec(),
+                ));
+            })
+            .unwrap();
+        assert_eq!(seen, vec![(key, 9, owner, vec![1, 2, 3, 4, 5])]);
+
+        let added = Pubkey::new_unique();
+        let account = StoredAccount {
+            key: added,
+            lamports: 1,
+            rent_epoch: u64::MAX,
+            owner,
+            executable: false,
+            data: &[7; 13],
+        };
+        folder.append_accounts([account]).unwrap();
+        let mut held = Vec::new();
+        folder
+            .read_accounts(|account| held.push(account.key))
+            .unwrap();
+        assert_eq!(held, vec![key, added]);
+        fs::remove_dir_all(folder.dir).unwrap();
+    }
+
+    #[cfg(feature = "ingest")]
+    #[test]
+    fn the_archive_has_agaves_layout_and_reads_back() {
+        let folder = test_folder("write-archive");
+        folder.save_snapshot_file("version", &b"1.2.0"[..]).unwrap();
+        folder
+            .save_snapshot_file("snapshots/100/100", &b"bank state"[..])
+            .unwrap();
+        folder
+            .save_snapshot_file("snapshots/status_cache", &b"cache"[..])
+            .unwrap();
+        let (key, owner) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let account = StoredAccount {
+            key,
+            lamports: 9,
+            rent_epoch: u64::MAX,
+            owner,
+            executable: false,
+            data: &[1, 2, 3],
+        };
+        folder.write_accounts([account]).unwrap();
+        let hash = Hash::new_from_array([1; 32]);
+
+        let path = folder
+            .write_snapshot_archive(SnapshotArchive { slot: 100, hash })
+            .unwrap();
+
+        assert_eq!(
+            path.file_name().unwrap().to_str().unwrap(),
+            "snapshot-100-4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi.tar.zst"
+        );
+        let mut seen = Vec::new();
+        let mut others = Vec::new();
+        crate::ingest::read_archive(
+            File::open(&path).unwrap(),
+            |slot, account| seen.push((slot, account.key, account.lamports)),
+            |path, file| {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                others.push((path.to_string(), bytes));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, vec![(100, key, 9)]);
+        others.sort();
+        assert_eq!(
+            others,
+            vec![
+                ("snapshots/100/100".to_string(), b"bank state".to_vec()),
+                ("snapshots/status_cache".to_string(), b"cache".to_vec()),
+                ("version".to_string(), b"1.2.0".to_vec()),
+            ]
+        );
+        fs::remove_dir_all(folder.dir).unwrap();
+    }
+
+    #[test]
+    fn not_held_accounts_can_be_read_back() {
+        let folder = test_folder("not-held");
+        assert!(folder.read_not_held().unwrap().is_empty());
+        let keys = HashSet::from([Pubkey::new_unique(), Pubkey::new_unique()]);
+        folder.write_not_held(&keys).unwrap();
+        assert_eq!(HashSet::from_iter(folder.read_not_held().unwrap()), keys);
+        fs::remove_dir_all(folder.dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_files_keep_their_path_and_bytes() {
+        let folder = test_folder("save-file");
+        folder
+            .save_snapshot_file("snapshots/100/100", &b"bank state"[..])
+            .unwrap();
+        assert_eq!(
+            fs::read(folder.dir.join("snapshot/snapshots/100/100")).unwrap(),
+            b"bank state"
+        );
+        fs::remove_dir_all(folder.dir).unwrap();
+    }
+
+    #[test]
+    fn a_path_that_leaves_the_folder_is_refused() {
+        let folder = test_folder("unsafe-path");
+        assert!(folder.save_snapshot_file("../outside", &b"x"[..]).is_err());
+        assert!(
+            folder
+                .save_snapshot_file("/etc/outside", &b"x"[..])
+                .is_err()
+        );
+        fs::remove_dir_all(folder.dir).unwrap();
+    }
+}

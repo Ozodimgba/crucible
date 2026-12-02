@@ -1,9 +1,4 @@
-//! Turns shreds into blocks.
-//!
-//! [`BlockIngest`] takes shreds from anywhere through
-//! [`BlockIngest::insert_shred`] and gives back a [`Block`] each time one is complete.
-
-use std::{sync::Arc, time::Instant};
+//! Reads a block from its data shreds.
 
 use solana_entry::{
     block_component::{BlockComponent, VersionedBlockFooter, VersionedBlockMarker},
@@ -12,103 +7,14 @@ use solana_entry::{
 use solana_hash::Hash;
 use solana_ledger::shred::{self, Shred, Shredder};
 
-use super::{
-    assembler::{Assembler, IncompleteBlock, RecoveryFailed},
-    keys::BlockKeys,
-    repair::Want,
-};
+pub const DATA_SHRED_SIZE: usize = 1203;
 
-/// What can go wrong when ingest takes a shred.
-#[derive(Debug, thiserror::Error)]
-pub enum IngestError {
-    #[error(transparent)]
-    Recovery(#[from] RecoveryFailed),
-    #[error(transparent)]
-    Deshred(#[from] DeshredFailed),
-}
-
-/// A block had all its data shreds but could not be read into entries.
+/// A complete block that could not be read.
 #[derive(Debug, thiserror::Error)]
 #[error("slot {slot}: {source}")]
 pub struct DeshredFailed {
     pub slot: u64,
     pub source: DeshredError,
-}
-
-/// One complete block: all its data shreds arrived or were rebuilt, and it was read.
-#[derive(Debug)]
-pub struct Block {
-    pub slot: u64,
-    /// The slot of the block this one builds on. Not always `slot - 1`,
-    /// because a slot can pass without a block.
-    pub parent_slot: u64,
-    /// The block's data shreds, in order, as the leader made them. Agave's
-    /// replay reads a block from its shreds, so these are what gets saved.
-    pub shreds: Vec<Arc<Shred>>,
-    pub keys: BlockKeys,
-    /// Data shreds that had to be rebuilt from code shreds.
-    pub recovered_shreds: usize,
-}
-
-/// What one call to [`BlockIngest::insert_shred`] produced. Usually both are empty.
-#[derive(Debug, Default)]
-#[must_use]
-pub struct Inserted {
-    /// The block this shred finished, if it finished one.
-    pub block: Option<Block>,
-    /// Blocks dropped because the chain moved past their slot before they were complete.
-    pub incomplete: Vec<IncompleteBlock>,
-}
-
-/// Give it shreds, from any source. It gives back finished blocks.
-#[derive(Default)]
-pub struct BlockIngest {
-    assembler: Assembler,
-    /// Dropped blocks not reported yet. They wait here if a call ends in an error.
-    incomplete: Vec<IncompleteBlock>,
-}
-
-impl BlockIngest {
-    /// Take one shred. On `Err` the shred was still kept.
-    ///
-    /// Blocks that are too old are dropped here too, so there is nothing else to call.
-    pub fn insert_shred(&mut self, shred: Arc<Shred>) -> Result<Inserted, IngestError> {
-        let inserted = self.assembler.insert(shred);
-        while let Some(incomplete) = self.assembler.pop_expired() {
-            self.incomplete.push(incomplete);
-        }
-        let block = match inserted? {
-            Some(slot) => self.take_block(slot)?,
-            None => None,
-        };
-        Ok(Inserted {
-            block,
-            incomplete: std::mem::take(&mut self.incomplete),
-        })
-    }
-
-    /// What to ask peers for right now, to complete blocks with missing shreds.
-    /// Call this often. Give the shreds that come back to [`BlockIngest::insert_shred`].
-    pub fn wanted(&mut self, now: Instant) -> Vec<Want> {
-        self.assembler.wanted(now)
-    }
-
-    /// Read the slot's shreds into a block if all its data shreds are there.
-    fn take_block(&mut self, slot: u64) -> Result<Option<Block>, DeshredFailed> {
-        let Some(shreds) = self.assembler.take_if_full(slot) else {
-            return Ok(None);
-        };
-        let failed = |source| DeshredFailed { slot, source };
-        let parent_slot = parent_slot(shreds.data_shreds()).map_err(failed)?;
-        let entries = read_entries(shreds.data_shreds()).map_err(failed)?;
-        Ok(Some(Block {
-            slot,
-            parent_slot,
-            keys: BlockKeys::collect(&entries),
-            recovered_shreds: shreds.recovered(),
-            shreds: shreds.into_data_shreds(),
-        }))
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -123,13 +29,15 @@ pub enum DeshredError {
     Empty,
 }
 
-/// The slot of the block this one builds on. Every data shred of a block says it.
-fn parent_slot<'a>(data_shreds: impl IntoIterator<Item = &'a Shred>) -> Result<u64, DeshredError> {
+/// The slot of the block this one builds on.
+pub fn parent_slot<'a>(
+    data_shreds: impl IntoIterator<Item = &'a Shred>,
+) -> Result<u64, DeshredError> {
     let first = data_shreds.into_iter().next().ok_or(DeshredError::Empty)?;
     first.parent().map_err(DeshredError::Parent)
 }
 
-/// Read a block's entries. Pass every data shred of its slot, in index order.
+/// Read a block's entries. Pass all its data shreds, in order.
 pub fn read_entries<'a>(
     data_shreds: impl IntoIterator<Item = &'a Shred>,
 ) -> Result<Vec<Entry>, DeshredError> {
@@ -142,8 +50,7 @@ pub fn read_entries<'a>(
     Ok(entries)
 }
 
-/// The bank hash the block's leader put in its footer: what the chain got for
-/// this block. `None` if the block has no footer, as before Alpenglow.
+/// The bank hash in the block's footer. Blocks before Alpenglow have none.
 pub fn footer_bank_hash<'a>(
     data_shreds: impl IntoIterator<Item = &'a Shred>,
 ) -> Result<Option<Hash>, DeshredError> {
@@ -158,8 +65,7 @@ pub fn footer_bank_hash<'a>(
     Ok(footer.map(|VersionedBlockFooter::V1(footer)| footer.bank_hash))
 }
 
-/// Read the parts a block is made of, in order: batches of entries, and
-/// markers that carry the block's own information.
+/// A block is batches of entries, and markers with its own information.
 fn read_components<'a>(
     data_shreds: impl IntoIterator<Item = &'a Shred>,
 ) -> Result<Vec<BlockComponent>, DeshredError> {
@@ -167,20 +73,18 @@ fn read_components<'a>(
     let mut batch: Vec<&[u8]> = Vec::new();
     for shred in data_shreds {
         batch.push(shred.payload().as_ref());
-        // This flag marks the last shred of a batch.
         if shred.data_complete() {
             components.push(read_batch(&batch)?);
             batch.clear();
         }
     }
-    // Shreds left over here have no end flag. Joining them reports that.
+    // Leftover shreds have no end flag. Joining them reports that.
     if !batch.is_empty() {
         read_batch(&batch)?;
     }
     Ok(components)
 }
 
-/// Join one batch's shreds into bytes and decode them.
 fn read_batch(batch: &[&[u8]]) -> Result<BlockComponent, DeshredError> {
     let bytes = Shredder::deshred(batch.iter().copied())?;
     Ok(wincode::deserialize(&bytes)?)
@@ -188,63 +92,6 @@ fn read_batch(batch: &[&[u8]]) -> Result<BlockComponent, DeshredError> {
 
 #[cfg(test)]
 mod tests {
-    use solana_entry::entry::create_ticks;
-    use solana_hash::Hash;
-    use solana_keypair::Keypair;
-    use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
-
-    use super::*;
-
-    /// All shreds of a small slot.
-    fn shreds_of_slot(slot: u64) -> Vec<Arc<Shred>> {
-        Shredder::new(slot, slot - 1, 0, 42)
-            .unwrap()
-            .make_merkle_shreds_from_entries(
-                &Keypair::new(),
-                &create_ticks(64, 1, Hash::new_unique()),
-                true,
-                Hash::new_unique(),
-                0,
-                0,
-                &ReedSolomonCache::default(),
-                &mut ProcessShredsStats::default(),
-            )
-            .into_iter()
-            .map(Arc::new)
-            .collect()
-    }
-
-    #[test]
-    fn one_call_gives_the_block_and_the_dropped_blocks() {
-        let mut ingest = BlockIngest::default();
-
-        // The block of slot 1000 gets a single shred and is never complete.
-        let unfinished = shreds_of_slot(1_000).swap_remove(0);
-        let inserted = ingest.insert_shred(unfinished).unwrap();
-        assert!(inserted.block.is_none() && inserted.incomplete.is_empty());
-
-        // Slot 2000 arrives in full. Its first shred moves the chain far past
-        // slot 1000, so that call reports its block as dropped.
-        let mut blocks = Vec::new();
-        let mut dropped = Vec::new();
-        for shred in shreds_of_slot(2_000) {
-            let inserted = ingest.insert_shred(shred).unwrap();
-            blocks.extend(inserted.block);
-            dropped.extend(inserted.incomplete);
-        }
-
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0].slot, 2_000);
-        assert_eq!(blocks[0].parent_slot, 1_999);
-        assert!(!blocks[0].shreds.is_empty());
-        assert!(blocks[0].shreds.iter().all(|shred| shred.is_data()));
-        assert_eq!(dropped.len(), 1);
-        assert_eq!(dropped[0].slot, 1_000);
-    }
-}
-
-#[cfg(test)]
-mod read_tests {
     use solana_entry::entry::{create_ticks, next_entry};
     use solana_hash::Hash;
     use solana_keypair::Keypair;
@@ -255,7 +102,6 @@ mod read_tests {
 
     const SLOT: u64 = 1_000;
 
-    /// Entries with one transfer each, then some ticks.
     fn make_entries(num_transfers: usize) -> Vec<Entry> {
         let payer = Keypair::new();
         let mut hash = Hash::new_unique();
@@ -271,7 +117,6 @@ mod read_tests {
         entries
     }
 
-    /// Shred two batches of entries into one slot. Returns its data shreds in order.
     fn shred_two_batches(first: &[Entry], second: &[Entry]) -> Vec<Shred> {
         let shredder = Shredder::new(SLOT, SLOT - 1, 0, 42).unwrap();
         let keypair = Keypair::new();
@@ -313,7 +158,6 @@ mod read_tests {
                 .filter(|shred| shred.is_data())
                 .collect::<Vec<_>>()
         };
-        // A block on Alpenglow: its entries, then a footer with the bank hash.
         let made = make_entries(50);
         let entries = BlockComponent::EntryBatch(made.clone());
         let mut shreds = make(&entries, false, 0);
@@ -333,7 +177,6 @@ mod read_tests {
         shreds.extend(make(&footer, true, shreds.len() as u32));
 
         assert_eq!(footer_bank_hash(&shreds).unwrap(), Some(bank_hash));
-        // The footer carries no transactions.
         assert!(read_entries(&shreds).unwrap() == made);
     }
 

@@ -1,12 +1,10 @@
-//! Live ingest: join the chain, collect a run of blocks that follows a
-//! snapshot, then read that snapshot and write the run's folder.
+//! Live ingest: from the chain to a run folder.
 
 use std::{
-    cell::RefCell,
     collections::HashMap,
     io::Read,
     net::{IpAddr, SocketAddr, TcpStream, UdpSocket},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -22,82 +20,72 @@ use chainsmoker::{
     shred::spawn_shred_receiver,
 };
 use crucible::{
-    ingest::{
-        AccountSet, BlockIngest, Download, FilterTally, KeyList, PendingKeys, Repair, Run,
-        RunCollector, SnapshotArchive, SnapshotOffer, Want,
-        chainsmoker::{IngestEvent, IngestPlugin, repair_peers, snapshot_offers},
-        download, keep, resolve_pending, write_run, write_snapshot_archive,
+    format::{
+        folder::{ListedBlock, RunFolder, SnapshotArchive},
+        keys::PendingKeys,
     },
-    replay::GENESIS_ARCHIVE,
+    ingest::{
+        AccountFilter, AccountSet, BlockIngest, Download, KeyList, Repair, Run, RunCollector,
+        SnapshotOffer, Want,
+        chainsmoker::{IngestEvent, IngestPlugin, RepairPeer, repair_peers, snapshot_offers},
+        download,
+    },
+};
+use solana_gossip::cluster_info::ClusterInfo;
+
+use crate::{
+    MEGABYTE, MainError,
+    archives::{Limit, Location, Source, print_kept},
 };
 
-use crate::{MEGABYTE, MainError, USAGE, open_archive, print_kept, read_one_archive};
-
-/// An error that can be handed from one thread to another.
 type ThreadError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Where results are written, unless the command line says otherwise.
-pub const DEFAULT_OUT_DIR: &str = "crucible-out";
-/// Gossip listens here.
 const GOSSIP_PORT: u16 = 8000;
-/// Shreds arrive here.
 const TVU_PORT: u16 = 8001;
 const MIN_PEERS: usize = 100;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(120);
-/// How many shreds can wait for ingest before new ones are dropped.
 const SHRED_CHANNEL_CAPACITY: usize = 16_384;
-/// How many linked blocks make a run, unless the command line says otherwise.
-const DEFAULT_RUN_LENGTH: usize = 8;
-/// How often to ask gossip which snapshots peers offer.
 const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// How long a peer gets to accept a connection when we check whether it answers.
 const PEER_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
-/// How often to ask gossip again which peers answer repair requests.
 const REPAIR_PEERS_REFRESH: Duration = Duration::from_secs(5);
-/// To time a peer, read this much of its download, or for this long, whichever comes first.
+/// Time a peer on this many bytes, or this long, whichever comes first.
 const SPEED_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
 const SPEED_SAMPLE_TIME: Duration = Duration::from_secs(4);
 
-/// What the live command was asked for.
+#[derive(Debug, clap::Args)]
 pub struct Args {
+    /// This machine's address.
     bind_ip: IpAddr,
+    /// mainnet or testnet.
+    #[arg(default_value = "mainnet", value_parser = parse_network)]
     network: Network,
+    /// How many linked blocks make a run.
+    #[arg(default_value_t = 8)]
     run_length: usize,
+    /// The folder to write runs under.
+    #[arg(long, default_value = "crucible-out")]
+    out: PathBuf,
+    #[command(flatten)]
+    limit: Limit,
 }
 
-impl Args {
-    /// `first` is the bind address. The rest are optional.
-    pub fn parse(first: &str, mut rest: impl Iterator<Item = String>) -> Result<Self, MainError> {
-        let bind_ip = first.parse().map_err(|_| USAGE)?;
-        let network = match rest.next().as_deref() {
-            None | Some("mainnet") => Network::Mainnet,
-            Some("testnet") => Network::Testnet,
-            Some(other) => return Err(format!("unknown network: {other}").into()),
-        };
-        let run_length = match rest.next() {
-            Some(length) => length.parse()?,
-            None => DEFAULT_RUN_LENGTH,
-        };
-        Ok(Self {
-            bind_ip,
-            network,
-            run_length,
-        })
+fn parse_network(name: &str) -> Result<Network, String> {
+    match name {
+        "mainnet" => Ok(Network::Mainnet),
+        "testnet" => Ok(Network::Testnet),
+        _ => Err("it must be mainnet or testnet".to_string()),
     }
 }
 
-/// All of ingest, in order:
-/// 1. Join the chain and turn its shreds into blocks.
-/// 2. Wait for a run of blocks that follows a snapshot, then leave the chain.
-/// 3. Read that snapshot and keep the accounts the run needs.
-/// 4. Write the blocks and the kept accounts to a folder under `out`.
-pub fn run(args: Args, limit: u64, out: &Path) -> Result<(), MainError> {
+/// Collect a run from the chain, then keep the accounts it needs.
+pub fn run(args: Args) -> Result<(), MainError> {
     let Args {
         bind_ip,
         network,
         run_length,
+        out,
+        limit,
     } = args;
-    // Peers learn from gossip to send shreds to our TVU port.
     let gossip_socket = UdpSocket::bind((bind_ip, GOSSIP_PORT))?;
     let tvu_socket = UdpSocket::bind((bind_ip, TVU_PORT))?;
     let entrypoints = resolve_entrypoints(network)?;
@@ -116,8 +104,7 @@ pub fn run(args: Args, limit: u64, out: &Path) -> Result<(), MainError> {
     let (shred_tx, shred_rx) = tokio::sync::mpsc::channel(SHRED_CHANNEL_CAPACITY);
     let stop = Arc::new(AtomicBool::new(false));
 
-    // Repair: ask peers for shreds that never arrived. What they send back
-    // goes into the same channel as the shreds from the chain.
+    // Repaired shreds join the same channel as the rest.
     let repair = Repair::new(UdpSocket::bind((bind_ip, 0))?, keypair)?;
     let repair_reader = {
         let (repair, shreds, stop) = (Arc::clone(&repair), shred_tx.clone(), Arc::clone(&stop));
@@ -132,28 +119,10 @@ pub fn run(args: Args, limit: u64, out: &Path) -> Result<(), MainError> {
         })
     };
 
-    let cluster_info = &gossip_node.cluster_info;
-    // Listing the peers copies thousands of entries, so the list is reused for a while.
-    let peers = RefCell::new((Instant::now(), Vec::new()));
-    let found = wait_for_run(
-        &events,
-        run_length,
-        || snapshot_offers(cluster_info),
-        |wants| {
-            let Some(oldest) = wants.iter().map(Want::slot).min() else {
-                return;
-            };
-            let mut peers = peers.borrow_mut();
-            if peers.1.is_empty() || peers.0.elapsed() >= REPAIR_PEERS_REFRESH {
-                *peers = (Instant::now(), repair_peers(cluster_info, oldest));
-            }
-            repair.ask(wants, &peers.1);
-        },
-        || repair.summary(),
-    );
+    let peers = Peers::new(&gossip_node.cluster_info, &repair);
+    let found = wait_for_run(&events, run_length, peers);
 
-    // We have what we need from the chain, so stop taking shreds.
-    // Dropping the events lets the ingest thread finish without waiting on us.
+    // Stop taking shreds. Dropping the events frees the ingest thread.
     stop.store(true, Ordering::Relaxed);
     drop(events);
     feeder
@@ -166,12 +135,11 @@ pub fn run(args: Args, limit: u64, out: &Path) -> Result<(), MainError> {
         .map_err(|_| "gossip service thread panicked")?;
 
     match found {
-        Some((run, snapshot)) => ingest_snapshot(&run, snapshot, limit, out),
+        Some((run, snapshot)) => ingest_snapshot(&run, snapshot, &limit, &out),
         None => Ok(()),
     }
 }
 
-/// Pass every shred to the ingest plugin until told to stop.
 async fn feed_plugin(
     mut shreds: tokio::sync::mpsc::Receiver<Arc<Shred>>,
     plugin: IngestPlugin,
@@ -190,44 +158,29 @@ async fn feed_plugin(
     Ok(())
 }
 
-/// Print what ingest reports until some snapshot has a full run of blocks
-/// after it and a peer we can download it from.
-/// Returns that run and the snapshot's download, already started.
-///
-/// `snapshot_offers` returns the snapshots peers offer right now.
-/// `ask_for` is given the shreds ingest wants peers to send.
-/// `repair_summary` gives one line on how that is going.
+/// Wait for a run whose snapshot some peer lets us download.
+/// Returns the run and that download, already started.
 fn wait_for_run(
     events: &mpsc::Receiver<IngestEvent>,
     run_length: usize,
-    snapshot_offers: impl Fn() -> Vec<SnapshotOffer>,
-    ask_for: impl Fn(&[Want]),
-    repair_summary: impl Fn() -> String,
+    mut peers: Peers,
 ) -> Option<(Run, OpenSnapshot)> {
     let mut runs = RunCollector::new(run_length);
-    let mut peers = PeerCheck::default();
     let mut last_poll: Option<Instant> = None;
     for event in events {
         print_event(&event);
         match event {
             IngestEvent::Block(block) => runs.push(block),
-            IngestEvent::Wanted(wants) => ask_for(&wants),
+            IngestEvent::Wanted(wants) => peers.ask_for(&wants),
             IngestEvent::Incomplete(_) | IngestEvent::Failed(_) => {}
         }
 
         if last_poll.is_none_or(|at| at.elapsed() >= SNAPSHOT_POLL_INTERVAL) {
             last_poll = Some(Instant::now());
-            println!("{}", repair_summary());
-            let offers = snapshot_offers();
-            peers.check(offers.iter().map(|offer| offer.rpc));
-            for offer in offers {
+            println!("{}", peers.repair.summary());
+            for offer in peers.open_offers() {
                 let slot = offer.slot();
-                // A snapshot nobody will let us download is no use, so only
-                // snapshots with a peer that answers are counted.
-                if runs.wants_snapshot_slot(slot)
-                    && peers.answers(offer.rpc)
-                    && runs.add_snapshot_slot(slot)
-                {
+                if runs.add_snapshot_slot(slot) {
                     let behind = runs.newest_slot().unwrap_or(slot).saturating_sub(slot);
                     println!(
                         "snapshot of slot {slot} offered by {}, {behind} slots behind",
@@ -239,13 +192,11 @@ fn wait_for_run(
 
         if let Some(run) = runs.take_run() {
             print_run(&run);
-            let mut offers = snapshot_offers();
-            peers.check(offers.iter().map(|offer| offer.rpc));
-            // Only peers that answer are worth asking for the download.
-            offers.retain(|offer| offer.slot() == run.snapshot_slot && peers.answers(offer.rpc));
+            let mut offers = peers.open_offers();
+            offers.retain(|offer| offer.slot() == run.snapshot_slot);
             match open_snapshot(&offers) {
                 Some(snapshot) => return Some((run, snapshot)),
-                // Keep collecting. The next snapshot may have a peer that answers.
+                // The next snapshot may have a peer that answers.
                 None => println!(
                     "  none of its {} peers answered, waiting for another run",
                     offers.len()
@@ -256,15 +207,13 @@ fn wait_for_run(
     None
 }
 
-/// Read the snapshot a run follows, keep the accounts the run needs, and
-/// write everything to a folder named after the snapshot slot, under `out`.
+/// Keep the accounts the run needs, and write its folder.
 fn ingest_snapshot(
     run: &Run,
     snapshot: OpenSnapshot,
-    limit: u64,
+    limit: &Limit,
     out: &Path,
 ) -> Result<(), MainError> {
-    let dir = out.join(run.snapshot_slot.to_string());
     let key_list = KeyList::for_run(run);
     println!(
         "key list: {} keys ({} from transactions, {} added for the runtime){}",
@@ -275,43 +224,39 @@ fn ingest_snapshot(
     );
     let OpenSnapshot {
         newest,
-        urls,
+        newest_url,
+        mut download,
+        full_url,
         genesis_url,
-        first,
     } = snapshot;
 
-    // Pass one: keep what the filter wants.
-    std::fs::create_dir_all(&dir)?;
-    let mut tally = FilterTally::default();
-    let mut kept = AccountSet::default();
-    let mut first = Some(first);
-    // Where pass two reads each archive from. Normally the same addresses.
-    let mut pass_two_sources = urls.clone();
-    for (position, url) in urls.iter().enumerate() {
-        // The first archive is already open. The others are opened as we get to them.
-        // It is also the one taken at the snapshot slot, so its own files
-        // (the bank's state and hash) are the ones to save.
-        let (mut archive, save_files_to) = match first.take() {
-            Some(archive) => (archive, Some(dir.as_path())),
-            None => (download(url)?, None),
-        };
-        // A peer deletes an incremental archive within minutes, long before
-        // pass two gets to it. It is small, so keep a copy as it streams by.
-        if position == 0 && urls.len() > 1 {
-            let copy = dir.join("incremental.tar.zst");
-            archive.bytes = Box::new(CopyTo {
-                inner: archive.bytes,
-                file: std::fs::File::create(&copy)?,
-            });
-            pass_two_sources[0] = copy.display().to_string();
-        }
-        read_one_archive(url, archive, limit, save_files_to, |slot, account| {
-            let reason = keep(&account, &key_list.keys);
-            tally.add(&account, reason);
-            kept.offer(slot, &account, reason.is_some());
-        })?;
+    let folder = RunFolder::create(out.join(run.snapshot_slot.to_string()))?;
+    let mut filter = AccountFilter::new(&key_list);
+    let newest_source = limit.source(Location::Url(newest_url));
+    let mut pass_two_sources = Vec::new();
+    if full_url.is_some() {
+        // Peers delete incremental archives within minutes. Keep a copy for pass two.
+        let copy = folder.incremental_copy();
+        download.bytes = Box::new(CopyTo {
+            inner: download.bytes,
+            file: std::fs::File::create(&copy)?,
+        });
+        pass_two_sources.push(limit.source(Location::File(copy)));
+    } else {
+        pass_two_sources.push(newest_source.clone());
     }
-    print_kept(&tally, &kept);
+    // This archive is at the snapshot slot, so its bank files are the ones to save.
+    newest_source
+        .opened(download)
+        .read(Some(&folder), |slot, account| filter.offer(slot, &account))?;
+    if let Some(url) = full_url {
+        let full = limit.source(Location::Url(url));
+        full.open()?
+            .read(None, |slot, account| filter.offer(slot, &account))?;
+        pass_two_sources.push(full);
+    }
+    print_kept(&filter);
+    let mut kept = filter.kept;
     println!(
         "key list: {} of {} keys are in the snapshot",
         key_list
@@ -322,40 +267,86 @@ fn ingest_snapshot(
         key_list.keys.len()
     );
 
-    // If pass two fails, what pass one kept is still worth writing out.
-    if let Err(e) = fetch_learned_accounts(&key_list.pending, &pass_two_sources, limit, &mut kept) {
+    // What pass one kept is still worth writing.
+    if let Err(e) = fetch_learned_accounts(&key_list.pending, &pass_two_sources, &mut kept) {
         println!("pass two failed, continuing without it: {e}");
     }
 
-    write_run(&dir, run, &kept)?;
+    let blocks = run.blocks.iter().map(|block| {
+        let listed = ListedBlock {
+            slot: block.slot,
+            parent_slot: block.parent_slot,
+        };
+        (listed, block.shreds.as_slice())
+    });
+    folder.write_blocks(run.snapshot_slot, blocks)?;
+    folder.write_accounts(kept.stored())?;
     println!(
         "wrote {} blocks and {} accounts to {}",
         run.blocks.len(),
         kept.len(),
-        dir.display()
+        folder.path().display()
     );
-    let archive = write_snapshot_archive(&dir, newest)?;
+    let archive = folder.write_snapshot_archive(newest)?;
     println!("mini snapshot: {}", archive.display());
 
-    // Replay needs the chain's genesis to load a bank. It is small, and saving
-    // it here means replay never needs the network.
-    match save_genesis(&genesis_url, &dir) {
+    // With genesis saved, replay never needs the network.
+    match save_genesis(&genesis_url, &folder.genesis_archive()) {
         Ok(()) => println!("saved genesis from {genesis_url}"),
         Err(e) => println!("could not save genesis from {genesis_url}: {e}"),
     }
     Ok(())
 }
 
-/// Remembers which peers accept a connection, so each is only tried once.
-/// Most peers that offer a snapshot keep the port closed.
+/// The peers we learn of from gossip: what they offer, and asking them for shreds.
+struct Peers<'a> {
+    cluster_info: &'a ClusterInfo,
+    repair: &'a Repair,
+    check: PeerCheck,
+    /// Listing these is slow, so the list is reused for a while.
+    repair_peers: Vec<RepairPeer>,
+    listed: Instant,
+}
+
+impl<'a> Peers<'a> {
+    fn new(cluster_info: &'a ClusterInfo, repair: &'a Repair) -> Self {
+        Self {
+            cluster_info,
+            repair,
+            check: PeerCheck::default(),
+            repair_peers: Vec::new(),
+            listed: Instant::now(),
+        }
+    }
+
+    /// The snapshots some peer lets us download.
+    fn open_offers(&mut self) -> Vec<SnapshotOffer> {
+        let mut offers = snapshot_offers(self.cluster_info);
+        self.check.check(offers.iter().map(|offer| offer.rpc));
+        offers.retain(|offer| self.check.answers(offer.rpc));
+        offers
+    }
+
+    fn ask_for(&mut self, wants: &[Want]) {
+        let Some(oldest) = wants.iter().map(Want::slot).min() else {
+            return;
+        };
+        if self.repair_peers.is_empty() || self.listed.elapsed() >= REPAIR_PEERS_REFRESH {
+            self.repair_peers = repair_peers(self.cluster_info, oldest);
+            self.listed = Instant::now();
+        }
+        self.repair.ask(wants, &self.repair_peers);
+    }
+}
+
+/// Which peers accept a connection. Most don't.
 #[derive(Default)]
 struct PeerCheck {
     known: HashMap<SocketAddr, bool>,
 }
 
 impl PeerCheck {
-    /// Try every peer not tried before, all at once. Blocks pile up while this
-    /// waits, so it waits for one timeout in total, not one per peer.
+    /// Try all new peers at once. Blocks pile up while we wait.
     fn check(&mut self, peers: impl IntoIterator<Item = SocketAddr>) {
         let new: Vec<SocketAddr> = peers
             .into_iter()
@@ -376,47 +367,41 @@ impl PeerCheck {
         self.known.extend(new.into_iter().zip(answers));
     }
 
-    /// Whether the peer answered. Peers not checked yet count as no.
+    /// Peers not checked yet count as no.
     fn answers(&self, peer: SocketAddr) -> bool {
         self.known.get(&peer).copied().unwrap_or(false)
     }
 }
 
-fn save_genesis(url: &str, dir: &Path) -> Result<(), MainError> {
+fn save_genesis(url: &str, path: &Path) -> Result<(), MainError> {
     let mut archive = download(url)?;
-    let mut file = std::fs::File::create(dir.join(GENESIS_ARCHIVE))?;
+    let mut file = std::fs::File::create(path)?;
     std::io::copy(&mut archive.bytes, &mut file)?;
     Ok(())
 }
 
-/// A snapshot on a peer that answered.
 struct OpenSnapshot {
-    /// The archive taken at the snapshot slot.
     newest: SnapshotArchive,
-    /// The addresses of the snapshot's archives, newest first.
-    urls: Vec<String>,
-    /// Where the same peer serves the chain's genesis archive.
+    newest_url: String,
+    /// Already started.
+    download: Download,
+    /// Set if the newest archive is incremental.
+    full_url: Option<String>,
     genesis_url: String,
-    /// The download of the first archive, already started.
-    first: Download,
 }
 
 /// Start downloading from the fastest peer that answers.
 ///
-/// Most peers that offer a snapshot keep the port closed, and the open ones
-/// differ a lot in speed. So each open one is timed on a short piece of the
-/// download, and the fastest is kept. The piece already read is not wasted:
-/// it is put back in front of the rest of that peer's download.
-/// The newest archive comes first, because peers delete those soonest.
+/// Each peer is timed on the start of the download. Those bytes are kept.
+/// The newest archive comes first, because peers delete it soonest.
 fn open_snapshot(offers: &[SnapshotOffer]) -> Option<OpenSnapshot> {
     let mut fastest: Option<(f64, OpenSnapshot)> = None;
     for offer in offers {
-        let urls: Vec<String> = offer
-            .incremental_url()
-            .into_iter()
-            .chain([offer.full_url()])
-            .collect();
-        let mut first = match download(&urls[0]) {
+        let (newest_url, full_url) = match offer.incremental_url() {
+            Some(incremental) => (incremental, Some(offer.full_url())),
+            None => (offer.full_url(), None),
+        };
+        let mut first = match download(&newest_url) {
             Ok(first) => first,
             Err(e) => {
                 println!("  {e}");
@@ -440,9 +425,10 @@ fn open_snapshot(offers: &[SnapshotOffer]) -> Option<OpenSnapshot> {
         if fastest.as_ref().is_none_or(|(best, _)| speed > *best) {
             let snapshot = OpenSnapshot {
                 newest: offer.newest(),
+                newest_url,
+                download: first,
+                full_url,
                 genesis_url: offer.genesis_url(),
-                urls,
-                first,
             };
             fastest = Some((speed, snapshot));
         }
@@ -455,8 +441,7 @@ fn open_snapshot(offers: &[SnapshotOffer]) -> Option<OpenSnapshot> {
     Some(snapshot)
 }
 
-/// Read the start of a download to see how fast it comes in.
-/// Returns what was read, and the speed in bytes a second.
+/// Returns the bytes read, and the speed in bytes a second.
 fn time_download(bytes: &mut dyn Read) -> std::io::Result<(Vec<u8>, f64)> {
     let started = Instant::now();
     let mut sample = Vec::with_capacity(SPEED_SAMPLE_BYTES);
@@ -473,25 +458,20 @@ fn time_download(bytes: &mut dyn Read) -> std::io::Result<(Vec<u8>, f64)> {
     Ok((sample, speed))
 }
 
-/// Pass two: fetch accounts we only learned we need from what pass one kept.
+/// Pass two: fetch accounts pass one only told us about.
 ///
-/// By the time pass one has read the account that names them, their own
-/// account may have streamed past. So the archives are read once more, this
-/// time for those accounts only. There are two kinds:
-/// - the validators the kept vote accounts vote for. The runtime pays each
-///   block's fees to its leader, and no transaction names the leader.
-/// - keys transactions name indirectly, through lookup tables. If no
-///   transaction version does that any more, delete that one line below.
+/// They may have streamed past before we knew their keys:
+/// - validators, who are paid each block's fees
+/// - keys named through lookup tables
 fn fetch_learned_accounts(
     pending: &PendingKeys,
-    sources: &[String],
-    limit: u64,
+    sources: &[Source],
     kept: &mut AccountSet,
 ) -> Result<(), MainError> {
     let mut wanted = kept.vote_identities();
     let validators = wanted.len();
-    // Keys named through lookup tables.
-    let resolved = resolve_pending(pending, kept);
+    // Delete this if lookup tables go away.
+    let resolved = pending.resolve(|key| kept.get(key).map(|account| account.data.clone()));
     wanted.extend(resolved.keys);
     wanted.retain(|key| kept.get(key).is_none());
     println!(
@@ -505,19 +485,12 @@ fn fetch_learned_accounts(
     }
 
     for source in sources {
-        read_one_archive(
-            source,
-            open_archive(source)?,
-            limit,
-            None,
-            |slot, account| {
-                // Only the wanted accounts are offered. Everything else was
-                // settled in pass one and must be left as it is.
-                if wanted.contains(&account.key) {
-                    kept.offer(slot, &account, true);
-                }
-            },
-        )?;
+        source.open()?.read(None, |slot, account| {
+            // Pass one settled everything else. Leave it.
+            if wanted.contains(&account.key) {
+                kept.offer(slot, &account, true);
+            }
+        })?;
     }
     println!(
         "pass two fetched {} of {} accounts",
@@ -527,7 +500,7 @@ fn fetch_learned_accounts(
     Ok(())
 }
 
-/// Passes a download through, and writes a copy of it to a file.
+/// Copies a download to a file as it passes through.
 struct CopyTo {
     inner: Box<dyn Read + Send>,
     file: std::fs::File,
@@ -557,7 +530,7 @@ fn print_event(event: &IngestEvent) {
                 Some(missing) => format!("{missing} missing"),
                 None => "last shred never seen".to_string(),
             };
-            // One item per set that fell short: first index, then what we held of it.
+            // Per set: first index, data shreds, code shreds.
             let sets: Vec<String> = block
                 .sets
                 .iter()
@@ -593,7 +566,7 @@ fn print_run(run: &Run) {
     );
 }
 
-/// The keys still to be worked out, as words to end a line with. Empty if there are none.
+/// Empty if nothing is pending.
 fn pending_note(pending: &PendingKeys) -> String {
     if pending.is_empty() {
         String::new()

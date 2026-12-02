@@ -1,35 +1,33 @@
-//! Decides which accounts of a snapshot to keep, and holds the kept ones.
+//! Which snapshot accounts to keep.
 
 use std::collections::{HashMap, HashSet};
 
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::{bpf_loader_upgradeable, stake, vote};
 
-use super::{keys::is_key_source, snapshot::StoredAccount};
+use super::KeyList;
+use crate::format::{account_file::StoredAccount, keys::is_key_source};
 
-/// The upgradeable loader starts every account it owns with a number saying
-/// what the account is. This one means "program code".
+/// How the upgradeable loader marks program code.
 const PROGRAM_CODE_TAG: [u8; 4] = 3u32.to_le_bytes();
 
 /// Why an account is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Keep {
-    /// It is on the key list.
+enum Keep {
+    /// On the key list.
     Listed,
-    /// It is a program. Any account could be owned by it.
+    /// Any account could be owned by it.
     Program,
-    /// It holds the code of an upgradeable program.
+    /// The code of an upgradeable program.
     ProgramCode,
-    /// Some transaction version needs it to work out keys it names
-    /// indirectly. Today that means lookup tables.
+    /// A lookup table.
     KeySource,
-    /// It is a stake or vote account. Agave will not load a bank unless every
-    /// one the bank knows about is there.
+    /// Agave needs all of these to load a bank.
     StakeOrVote,
 }
 
-/// Decide whether to keep an account. `None` means drop it.
-pub fn keep(account: &StoredAccount, key_list: &HashSet<Pubkey>) -> Option<Keep> {
+/// `None` means drop it.
+fn keep(account: &StoredAccount, key_list: &HashSet<Pubkey>) -> Option<Keep> {
     if key_list.contains(&account.key) {
         Some(Keep::Listed)
     } else if account.executable {
@@ -47,7 +45,6 @@ pub fn keep(account: &StoredAccount, key_list: &HashSet<Pubkey>) -> Option<Keep>
     }
 }
 
-/// How many accounts, and how many bytes of account data.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Count {
     pub accounts: u64,
@@ -61,7 +58,6 @@ impl Count {
     }
 }
 
-/// What the filter kept and dropped, counted by reason.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FilterTally {
     pub listed: Count,
@@ -73,7 +69,7 @@ pub struct FilterTally {
 }
 
 impl FilterTally {
-    pub fn add(&mut self, account: &StoredAccount, kept: Option<Keep>) {
+    fn add(&mut self, account: &StoredAccount, kept: Option<Keep>) {
         let count = match kept {
             Some(Keep::Listed) => &mut self.listed,
             Some(Keep::Program) => &mut self.programs,
@@ -86,7 +82,30 @@ impl FilterTally {
     }
 }
 
-/// An account we keep, owning its data.
+/// Keeps the accounts a run needs, and counts what it kept and dropped.
+pub struct AccountFilter<'a> {
+    key_list: &'a KeyList,
+    pub tally: FilterTally,
+    pub kept: AccountSet,
+}
+
+impl<'a> AccountFilter<'a> {
+    pub fn new(key_list: &'a KeyList) -> Self {
+        Self {
+            key_list,
+            tally: FilterTally::default(),
+            kept: AccountSet::default(),
+        }
+    }
+
+    /// Take one copy of an account, written in `slot`.
+    pub fn offer(&mut self, slot: u64, account: &StoredAccount) {
+        let reason = keep(account, &self.key_list.keys);
+        self.tally.add(account, reason);
+        self.kept.offer(slot, account, reason.is_some());
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptAccount {
     pub lamports: u64,
@@ -97,7 +116,6 @@ pub struct KeptAccount {
 }
 
 impl KeptAccount {
-    /// This account as a snapshot stores it, under `key`.
     pub fn as_stored(&self, key: Pubkey) -> StoredAccount<'_> {
         StoredAccount {
             key,
@@ -110,12 +128,10 @@ impl KeptAccount {
     }
 }
 
-/// The validator a vote account votes for. `None` if it is not a vote account.
+/// The validator behind a vote account.
 ///
-/// The runtime pays each block's fees to its leader, the validator. That
-/// account is named by no transaction, so it is only found through its vote
-/// account. Every version of a vote account starts with a 4-byte version
-/// number, then the validator's key.
+/// Validators are paid block fees, but no transaction names them.
+/// A vote account starts with a 4-byte version, then the validator's key.
 pub fn vote_identity(owner: &Pubkey, data: &[u8]) -> Option<Pubkey> {
     if *owner != vote::ID {
         return None;
@@ -124,55 +140,37 @@ pub fn vote_identity(owner: &Pubkey, data: &[u8]) -> Option<Pubkey> {
     (key != Pubkey::default()).then_some(key)
 }
 
-impl AccountSet {
-    /// The validators the kept vote accounts vote for.
-    pub fn vote_identities(&self) -> HashSet<Pubkey> {
-        self.accounts()
-            .filter_map(|(_, account)| vote_identity(&account.owner, &account.data))
-            .collect()
-    }
-}
-
-/// The newest thing we know about one key.
 struct Entry {
-    /// The slot this copy was written in.
+    /// When this copy was written.
     slot: u64,
-    /// `None` means the account is gone as of that slot.
-    /// Boxed because most entries are closed accounts, and those should stay small.
+    /// `None` means closed. Boxed to keep closed entries small.
     account: Option<Box<KeptAccount>>,
 }
 
 /// The accounts kept from a snapshot.
 ///
-/// A snapshot is a full archive with an incremental one on top, so the same
-/// account can show up more than once. Copies can be offered in any order.
-/// The copy from the latest slot wins, and an account that was closed stays
-/// closed even if an older copy shows up later.
+/// An account can appear in both archives, in any order. The newest copy wins,
+/// and a closed account stays closed.
 #[derive(Default)]
 pub struct AccountSet {
     entries: HashMap<Pubkey, Entry>,
 }
 
 impl AccountSet {
-    /// Offer one copy of an account, written in `slot`.
+    /// Offer one copy of an account. `keep` says whether the filter wants it.
     ///
-    /// `keep` says whether the filter wants this copy. Copies we don't want
-    /// must be offered too, so a newer one can replace an older one we kept.
-    ///
-    /// A closed account is remembered only if the filter wants it, which
-    /// means it is on the key list. A snapshot holds far too many closed
-    /// accounts to remember them all, and one the run never names can't
-    /// change what the run does.
+    /// Offer unwanted copies too: they can replace an older one we kept.
+    /// Closed accounts are remembered only if wanted. There are too many.
     pub fn offer(&mut self, slot: u64, account: &StoredAccount, keep: bool) {
         let known = self.entries.get(&account.key);
         if known.is_some_and(|entry| entry.slot > slot) {
             return;
         }
         if !keep && known.is_none() {
-            // Nothing to replace and nothing to keep. This is almost every account.
+            // This is almost every account.
             return;
         }
-        // An account with no lamports has been closed.
+        // No lamports means closed.
         let closed = account.lamports == 0;
         let kept = (keep && !closed).then(|| {
             Box::new(KeptAccount {
@@ -192,12 +190,10 @@ impl AccountSet {
         );
     }
 
-    /// The kept account with this key, if there is one.
     pub fn get(&self, key: &Pubkey) -> Option<&KeptAccount> {
         self.entries.get(key)?.account.as_deref()
     }
 
-    /// How many accounts are kept.
     pub fn len(&self) -> usize {
         self.accounts().count()
     }
@@ -206,19 +202,29 @@ impl AccountSet {
         self.len() == 0
     }
 
-    /// How many bytes of account data are kept.
     pub fn data_bytes(&self) -> u64 {
         self.accounts()
             .map(|(_, account)| account.data.len() as u64)
             .sum()
     }
 
-    /// How many keys are remembered only because their account is gone.
+    /// How many closed accounts are remembered.
     pub fn closed(&self) -> usize {
         self.entries.len() - self.len()
     }
 
-    /// The kept accounts, in no particular order.
+    pub fn vote_identities(&self) -> HashSet<Pubkey> {
+        self.accounts()
+            .filter_map(|(_, account)| vote_identity(&account.owner, &account.data))
+            .collect()
+    }
+
+    pub fn stored(&self) -> impl Iterator<Item = StoredAccount<'_>> {
+        self.accounts()
+            .map(|(key, account)| account.as_stored(*key))
+    }
+
+    /// In no particular order.
     pub fn accounts(&self) -> impl Iterator<Item = (&Pubkey, &KeptAccount)> {
         self.entries
             .iter()
@@ -255,7 +261,7 @@ mod filter_tests {
         let someone = Pubkey::new_unique();
         let mut code = PROGRAM_CODE_TAG.to_vec();
         code.extend([0u8; 100]);
-        // An upgradeable loader account that is a buffer, not program code.
+        // A buffer, not program code.
         let buffer = 1u32.to_le_bytes();
 
         let cases = [
@@ -290,6 +296,18 @@ mod filter_tests {
             assert_eq!(kept, *expected);
             tally.add(account, kept);
         }
+
+        let list = KeyList {
+            keys: key_list,
+            ..KeyList::default()
+        };
+        let mut filter = AccountFilter::new(&list);
+        for (account, _) in &cases {
+            filter.offer(1, account);
+        }
+        assert_eq!(filter.tally, tally);
+        assert!(filter.kept.get(&listed).is_some());
+
         assert_eq!(tally.listed.accounts, 1);
         assert_eq!(tally.programs.accounts, 1);
         assert_eq!(
@@ -337,8 +355,8 @@ mod account_set_tests {
             .map(|(_, account)| account.lamports)
     }
 
-    /// The three cases: changed, closed, and untouched since the full snapshot.
-    /// `incremental_first` flips the order the two archives are read in.
+    /// An account changed, one closed and one untouched.
+    /// `incremental_first` flips the reading order.
     fn full_and_incremental(incremental_first: bool) {
         let (changed, closed, untouched) = (
             Pubkey::new_unique(),
@@ -407,7 +425,6 @@ mod account_set_tests {
         data[4..36].copy_from_slice(validator.as_ref());
 
         assert_eq!(vote_identity(&vote::ID, &data), Some(validator));
-        // Not a vote account, or one with no validator yet.
         assert_eq!(vote_identity(&Pubkey::new_unique(), &data), None);
         assert_eq!(vote_identity(&vote::ID, &[0u8; 100]), None);
         assert_eq!(vote_identity(&vote::ID, &[0u8; 8]), None);
@@ -427,7 +444,7 @@ mod account_set_tests {
         let key = Pubkey::new_unique();
         let mut set = AccountSet::default();
         set.offer(10, &copy(key, 5), true);
-        // Later the account changed into something the filter drops.
+        // Later the filter drops it.
         set.offer(20, &copy(key, 5), false);
         assert_eq!(lamports(&set, &key), None);
         // The old copy must not come back.
