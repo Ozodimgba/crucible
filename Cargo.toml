@@ -6,7 +6,7 @@ license = "Apache-2.0"
 
 [features]
 default = ["chainsmoker"]
-# Make run folders: read shreds and snapshots. Replay does not need it.
+# Collect blocks: read shreds and snapshots. Replay does not need it.
 ingest = [
     "dep:agave-feature-set",
     "dep:agave-reserved-account-keys",

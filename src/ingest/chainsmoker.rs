@@ -19,7 +19,7 @@ use solana_gossip::{cluster_info::ClusterInfo, contact_info::Protocol};
 use solana_pubkey::Pubkey;
 
 use super::{Block, BlockIngest, IncompleteBlock, IngestError, SnapshotOffer, Want};
-use crate::format::folder::SnapshotArchive;
+use crate::format::blocks_dir::SnapshotArchive;
 
 /// When full, new shreds are dropped.
 const SHRED_QUEUE_CAPACITY: usize = 16_384;

@@ -8,7 +8,7 @@ use std::{
 
 use crate::format::{
     account_file::{AccountFileReader, StoredAccount},
-    folder::SnapshotArchive,
+    blocks_dir::SnapshotArchive,
 };
 
 /// A peer's snapshot: a full archive, and maybe an incremental on top.

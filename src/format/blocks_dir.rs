@@ -1,4 +1,4 @@
-//! A run's folder on disk.
+//! Blocks on disk, with the mini snapshot they start from.
 //!
 //! - `run.txt`: the snapshot slot, then each block's slot and parent slot.
 //! - `blocks/<slot>.shreds`: a block's data shreds, end to end. All are one size.
@@ -70,35 +70,35 @@ pub struct ListedBlock {
 
 /// What `run.txt` says.
 #[derive(Debug, PartialEq, Eq)]
-pub struct RunList {
+pub struct BlockList {
     pub snapshot_slot: u64,
     /// Oldest first.
     pub blocks: Vec<ListedBlock>,
 }
 
 #[derive(Debug, Clone)]
-pub struct RunFolder {
+pub struct BlocksDir {
     dir: PathBuf,
 }
 
-impl RunFolder {
-    /// A folder that is already there.
+impl BlocksDir {
+    /// A directory that is already there.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
     }
 
-    /// Make the folder if it is not there yet.
+    /// Make the directory if it is not there yet.
     pub fn create(dir: impl Into<PathBuf>) -> io::Result<Self> {
-        let folder = Self::new(dir);
-        fs::create_dir_all(&folder.dir)?;
-        Ok(folder)
+        let blocks_dir = Self::new(dir);
+        fs::create_dir_all(&blocks_dir.dir)?;
+        Ok(blocks_dir)
     }
 
     pub fn path(&self) -> &Path {
         &self.dir
     }
 
-    /// The snapshot archive in the folder.
+    /// The snapshot archive.
     pub fn snapshot(&self) -> io::Result<SnapshotArchive> {
         for entry in fs::read_dir(&self.dir)? {
             let name = entry?.file_name();
@@ -142,7 +142,7 @@ impl RunFolder {
         write_all(File::create(self.dir.join(ACCOUNTS))?, accounts)
     }
 
-    /// Add accounts that are not in the folder yet.
+    /// Add accounts that are not there yet.
     pub fn append_accounts<'a>(
         &self,
         accounts: impl IntoIterator<Item = StoredAccount<'a>>,
@@ -184,7 +184,7 @@ impl RunFolder {
         fs::write(self.dir.join(RUN_LIST), list)
     }
 
-    pub fn read_run_list(&self) -> io::Result<RunList> {
+    pub fn read_list(&self) -> io::Result<BlockList> {
         let bad = || io::Error::new(io::ErrorKind::InvalidData, "run.txt is not as expected");
         let text = fs::read_to_string(self.dir.join(RUN_LIST))?;
         let mut snapshot_slot = None;
@@ -193,7 +193,7 @@ impl RunFolder {
             let words: Vec<&str> = line.split_whitespace().collect();
             match words[..] {
                 ["snapshot_slot", slot] => snapshot_slot = Some(slot.parse().map_err(|_| bad())?),
-                // Older folders also list a bank hash.
+                // Older lists also have a bank hash.
                 ["block", slot, "parent", parent, ..] => blocks.push(ListedBlock {
                     slot: slot.parse().map_err(|_| bad())?,
                     parent_slot: parent.parse().map_err(|_| bad())?,
@@ -201,7 +201,7 @@ impl RunFolder {
                 _ => return Err(bad()),
             }
         }
-        Ok(RunList {
+        Ok(BlockList {
             snapshot_slot: snapshot_slot.ok_or_else(bad)?,
             blocks,
         })
@@ -252,7 +252,7 @@ impl RunFolder {
 
     /// Save one of the snapshot's own files.
     pub fn save_snapshot_file(&self, path: &str, mut contents: impl Read) -> io::Result<()> {
-        // A peer chose this path. Keep it inside our folder.
+        // A peer chose this path. Keep it inside our directory.
         let path = Path::new(path);
         if !path
             .components()
@@ -319,10 +319,10 @@ mod tests {
 
     use super::*;
 
-    fn test_folder(name: &str) -> RunFolder {
+    fn test_dir(name: &str) -> BlocksDir {
         let dir = std::env::temp_dir().join(format!("crucible-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        RunFolder::create(dir).unwrap()
+        BlocksDir::create(dir).unwrap()
     }
 
     fn data_shreds_of_slot(slot: u64) -> Vec<Arc<Shred>> {
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn what_is_written_can_be_read_back() {
-        let folder = test_folder("write-run");
+        let blocks_dir = test_dir("write-run");
         let shreds = data_shreds_of_slot(102);
         let listed = |slot, parent_slot| ListedBlock { slot, parent_slot };
         let (key, owner) = (Pubkey::new_unique(), Pubkey::new_unique());
@@ -360,23 +360,23 @@ mod tests {
         };
 
         let blocks = [listed(102, 100), listed(103, 102)];
-        folder
+        blocks_dir
             .write_blocks(100, blocks.map(|block| (block, &shreds[..])))
             .unwrap();
-        folder.write_accounts([account]).unwrap();
+        blocks_dir.write_accounts([account]).unwrap();
 
         assert_eq!(
-            folder.read_run_list().unwrap(),
-            RunList {
+            blocks_dir.read_list().unwrap(),
+            BlockList {
                 snapshot_slot: 100,
                 blocks: blocks.to_vec(),
             }
         );
-        let read_back = folder.read_block_shreds(102).unwrap();
+        let read_back = blocks_dir.read_block_shreds(102).unwrap();
         assert_eq!(read_back.len(), shreds.len());
         assert!(read_back.iter().zip(&shreds).all(|(a, b)| a == b.as_ref()));
 
-        let bytes = fs::read(folder.dir.join(ACCOUNTS)).unwrap();
+        let bytes = fs::read(blocks_dir.dir.join(ACCOUNTS)).unwrap();
         let mut seen = Vec::new();
         AccountFileReader::default()
             .read(&bytes[..], bytes.len() as u64, |account| {
@@ -399,24 +399,26 @@ mod tests {
             executable: false,
             data: &[7; 13],
         };
-        folder.append_accounts([account]).unwrap();
+        blocks_dir.append_accounts([account]).unwrap();
         let mut held = Vec::new();
-        folder
+        blocks_dir
             .read_accounts(|account| held.push(account.key))
             .unwrap();
         assert_eq!(held, vec![key, added]);
-        fs::remove_dir_all(folder.dir).unwrap();
+        fs::remove_dir_all(blocks_dir.dir).unwrap();
     }
 
     #[cfg(feature = "ingest")]
     #[test]
     fn the_archive_has_agaves_layout_and_reads_back() {
-        let folder = test_folder("write-archive");
-        folder.save_snapshot_file("version", &b"1.2.0"[..]).unwrap();
-        folder
+        let blocks_dir = test_dir("write-archive");
+        blocks_dir
+            .save_snapshot_file("version", &b"1.2.0"[..])
+            .unwrap();
+        blocks_dir
             .save_snapshot_file("snapshots/100/100", &b"bank state"[..])
             .unwrap();
-        folder
+        blocks_dir
             .save_snapshot_file("snapshots/status_cache", &b"cache"[..])
             .unwrap();
         let (key, owner) = (Pubkey::new_unique(), Pubkey::new_unique());
@@ -428,10 +430,10 @@ mod tests {
             executable: false,
             data: &[1, 2, 3],
         };
-        folder.write_accounts([account]).unwrap();
+        blocks_dir.write_accounts([account]).unwrap();
         let hash = Hash::new_from_array([1; 32]);
 
-        let path = folder
+        let path = blocks_dir
             .write_snapshot_archive(SnapshotArchive { slot: 100, hash })
             .unwrap();
 
@@ -462,41 +464,48 @@ mod tests {
                 ("version".to_string(), b"1.2.0".to_vec()),
             ]
         );
-        fs::remove_dir_all(folder.dir).unwrap();
+        fs::remove_dir_all(blocks_dir.dir).unwrap();
     }
 
     #[test]
     fn not_held_accounts_can_be_read_back() {
-        let folder = test_folder("not-held");
-        assert!(folder.read_not_held().unwrap().is_empty());
+        let blocks_dir = test_dir("not-held");
+        assert!(blocks_dir.read_not_held().unwrap().is_empty());
         let keys = HashSet::from([Pubkey::new_unique(), Pubkey::new_unique()]);
-        folder.write_not_held(&keys).unwrap();
-        assert_eq!(HashSet::from_iter(folder.read_not_held().unwrap()), keys);
-        fs::remove_dir_all(folder.dir).unwrap();
+        blocks_dir.write_not_held(&keys).unwrap();
+        assert_eq!(
+            HashSet::from_iter(blocks_dir.read_not_held().unwrap()),
+            keys
+        );
+        fs::remove_dir_all(blocks_dir.dir).unwrap();
     }
 
     #[test]
     fn snapshot_files_keep_their_path_and_bytes() {
-        let folder = test_folder("save-file");
-        folder
+        let blocks_dir = test_dir("save-file");
+        blocks_dir
             .save_snapshot_file("snapshots/100/100", &b"bank state"[..])
             .unwrap();
         assert_eq!(
-            fs::read(folder.dir.join("snapshot/snapshots/100/100")).unwrap(),
+            fs::read(blocks_dir.dir.join("snapshot/snapshots/100/100")).unwrap(),
             b"bank state"
         );
-        fs::remove_dir_all(folder.dir).unwrap();
+        fs::remove_dir_all(blocks_dir.dir).unwrap();
     }
 
     #[test]
-    fn a_path_that_leaves_the_folder_is_refused() {
-        let folder = test_folder("unsafe-path");
-        assert!(folder.save_snapshot_file("../outside", &b"x"[..]).is_err());
+    fn a_path_that_leaves_the_directory_is_refused() {
+        let blocks_dir = test_dir("unsafe-path");
         assert!(
-            folder
+            blocks_dir
+                .save_snapshot_file("../outside", &b"x"[..])
+                .is_err()
+        );
+        assert!(
+            blocks_dir
                 .save_snapshot_file("/etc/outside", &b"x"[..])
                 .is_err()
         );
-        fs::remove_dir_all(folder.dir).unwrap();
+        fs::remove_dir_all(blocks_dir.dir).unwrap();
     }
 }

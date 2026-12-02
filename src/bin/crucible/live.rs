@@ -1,4 +1,4 @@
-//! Live ingest: from the chain to a run folder.
+//! Live ingest: collects blocks from the chain.
 
 use std::{
     collections::HashMap,
@@ -21,7 +21,7 @@ use chainsmoker::{
 };
 use crucible::{
     format::{
-        folder::{ListedBlock, RunFolder, SnapshotArchive},
+        blocks_dir::{BlocksDir, ListedBlock, SnapshotArchive},
         keys::PendingKeys,
     },
     ingest::{
@@ -62,7 +62,7 @@ pub struct Args {
     /// How many linked blocks make a run.
     #[arg(default_value_t = 8)]
     run_length: usize,
-    /// The folder to write runs under.
+    /// Where to write the blocks.
     #[arg(long, default_value = "crucible-out")]
     out: PathBuf,
     #[command(flatten)]
@@ -207,7 +207,7 @@ fn wait_for_run(
     None
 }
 
-/// Keep the accounts the run needs, and write its folder.
+/// Keep the accounts the blocks need, and write it all out.
 fn ingest_snapshot(
     run: &Run,
     snapshot: OpenSnapshot,
@@ -230,13 +230,13 @@ fn ingest_snapshot(
         genesis_url,
     } = snapshot;
 
-    let folder = RunFolder::create(out.join(run.snapshot_slot.to_string()))?;
+    let blocks_dir = BlocksDir::create(out.join(run.snapshot_slot.to_string()))?;
     let mut filter = AccountFilter::new(&key_list);
     let newest_source = limit.source(Location::Url(newest_url));
     let mut pass_two_sources = Vec::new();
     if full_url.is_some() {
         // Peers delete incremental archives within minutes. Keep a copy for pass two.
-        let copy = folder.incremental_copy();
+        let copy = blocks_dir.incremental_copy();
         download.bytes = Box::new(CopyTo {
             inner: download.bytes,
             file: std::fs::File::create(&copy)?,
@@ -248,7 +248,9 @@ fn ingest_snapshot(
     // This archive is at the snapshot slot, so its bank files are the ones to save.
     newest_source
         .opened(download)
-        .read(Some(&folder), |slot, account| filter.offer(slot, &account))?;
+        .read(Some(&blocks_dir), |slot, account| {
+            filter.offer(slot, &account)
+        })?;
     if let Some(url) = full_url {
         let full = limit.source(Location::Url(url));
         full.open()?
@@ -279,19 +281,19 @@ fn ingest_snapshot(
         };
         (listed, block.shreds.as_slice())
     });
-    folder.write_blocks(run.snapshot_slot, blocks)?;
-    folder.write_accounts(kept.stored())?;
+    blocks_dir.write_blocks(run.snapshot_slot, blocks)?;
+    blocks_dir.write_accounts(kept.stored())?;
     println!(
         "wrote {} blocks and {} accounts to {}",
         run.blocks.len(),
         kept.len(),
-        folder.path().display()
+        blocks_dir.path().display()
     );
-    let archive = folder.write_snapshot_archive(newest)?;
+    let archive = blocks_dir.write_snapshot_archive(newest)?;
     println!("mini snapshot: {}", archive.display());
 
     // With genesis saved, replay never needs the network.
-    match save_genesis(&genesis_url, &folder.genesis_archive()) {
+    match save_genesis(&genesis_url, &blocks_dir.genesis_archive()) {
         Ok(()) => println!("saved genesis from {genesis_url}"),
         Err(e) => println!("could not save genesis from {genesis_url}: {e}"),
     }

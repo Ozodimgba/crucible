@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use crucible::{
     format::{
         block::{DeshredError, footer_bank_hash},
-        folder::{RunFolder, RunList},
+        blocks_dir::{BlockList, BlocksDir},
     },
     replay::{WriteRecorder, accounts_not_held, load_bank, load_genesis, replay_blocks},
 };
@@ -30,19 +30,19 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Make a run folder from the chain.
+    /// Collect blocks from the chain, and the mini snapshot they start from.
     #[cfg(feature = "chainsmoker")]
     Ingest(live::Args),
-    /// Replay a folder's blocks through Agave. Needs no network.
+    /// Replay blocks through Agave. Needs no network.
     Replay {
-        /// The run folder.
-        folder: PathBuf,
+        /// Where the blocks are.
+        blocks: PathBuf,
     },
-    /// Add accounts a folder is missing.
+    /// Add accounts the mini snapshot is missing.
     #[cfg(feature = "ingest")]
     AddAccounts {
-        /// The run folder.
-        folder: PathBuf,
+        /// Where the blocks are.
+        blocks: PathBuf,
         /// The snapshot's archives: addresses or files.
         #[arg(required = true)]
         archives: Vec<archives::Location>,
@@ -67,13 +67,13 @@ fn main() -> Result<(), MainError> {
     match Cli::parse().command {
         #[cfg(feature = "chainsmoker")]
         Command::Ingest(args) => live::run(args),
-        Command::Replay { folder } => replay(&RunFolder::new(folder)),
+        Command::Replay { blocks } => replay(&BlocksDir::new(blocks)),
         #[cfg(feature = "ingest")]
         Command::AddAccounts {
-            folder,
+            blocks,
             archives,
             limit,
-        } => archives::add_accounts(&RunFolder::new(folder), &limit.sources(archives)),
+        } => archives::add_accounts(&BlocksDir::new(blocks), &limit.sources(archives)),
         #[cfg(feature = "ingest")]
         Command::ReadSnapshot { archives, limit } => {
             archives::read_snapshot(&limit.sources(archives))
@@ -81,17 +81,20 @@ fn main() -> Result<(), MainError> {
     }
 }
 
-fn replay(folder: &RunFolder) -> Result<(), MainError> {
-    let genesis = load_genesis(&folder.genesis_archive(), &folder.unpacked_genesis())?;
-    let snapshot = folder.path().join(folder.snapshot()?.file_name());
-    let work_dir = folder.clear_work_dir()?;
+fn replay(blocks_dir: &BlocksDir) -> Result<(), MainError> {
+    let genesis = load_genesis(
+        &blocks_dir.genesis_archive(),
+        &blocks_dir.unpacked_genesis(),
+    )?;
+    let snapshot = blocks_dir.path().join(blocks_dir.snapshot()?.file_name());
+    let work_dir = blocks_dir.clear_work_dir()?;
 
     println!("loading {}", snapshot.display());
     let started = Instant::now();
-    let RunList {
+    let BlockList {
         snapshot_slot,
         blocks,
-    } = folder.read_run_list()?;
+    } = blocks_dir.read_list()?;
     let writes = Arc::new(WriteRecorder::new(snapshot_slot));
     let bank = load_bank(&snapshot, &genesis, &work_dir, Some(writes.clone()))?;
     println!(
@@ -103,7 +106,7 @@ fn replay(folder: &RunFolder) -> Result<(), MainError> {
 
     let shreds: Vec<_> = blocks
         .iter()
-        .map(|block| folder.read_block_shreds(block.slot))
+        .map(|block| blocks_dir.read_block_shreds(block.slot))
         .collect::<Result<_, _>>()?;
 
     // Replay stops at the first bad block, so check every block up front.
@@ -154,7 +157,7 @@ fn replay(folder: &RunFolder) -> Result<(), MainError> {
         );
     }
     let mut held = HashSet::new();
-    folder.read_accounts(|account| {
+    blocks_dir.read_accounts(|account| {
         held.insert(account.key);
     })?;
     let mut to_check: HashSet<Pubkey> = not_held.into_values().flatten().collect();
@@ -164,7 +167,7 @@ fn replay(folder: &RunFolder) -> Result<(), MainError> {
             .into_iter()
             .filter(|key| !held.contains(key)),
     );
-    let list = folder.write_not_held(&to_check)?;
+    let list = blocks_dir.write_not_held(&to_check)?;
     println!(
         "{} accounts touched by the blocks are not in the mini snapshot. Listed in {}, \
          and add-accounts checks each against the snapshot.",
@@ -190,10 +193,10 @@ mod tests {
     }
 
     #[test]
-    fn replay_takes_one_folder_and_nothing_else() {
+    fn replay_takes_one_path_and_nothing_else() {
         assert!(matches!(
             parse("crucible replay dir"),
-            Ok(Command::Replay { folder }) if folder == Path::new("dir")
+            Ok(Command::Replay { blocks }) if blocks == Path::new("dir")
         ));
         assert!(parse("crucible replay").is_err());
         assert!(parse("crucible replay dir --max-mb 5").is_err());
@@ -204,14 +207,14 @@ mod tests {
     #[test]
     fn archives_are_addresses_or_files() {
         let Ok(Command::AddAccounts {
-            folder,
+            blocks,
             archives,
             limit,
         }) = parse("crucible add-accounts dir http://peer/a.tar.zst b.tar.zst --max-mb 5")
         else {
             panic!("should parse");
         };
-        assert_eq!(folder, Path::new("dir"));
+        assert_eq!(blocks, Path::new("dir"));
         assert!(matches!(
             archives[..],
             [archives::Location::Url(_), archives::Location::File(_)]

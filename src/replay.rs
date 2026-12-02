@@ -295,7 +295,7 @@ mod load_tests {
 
     use super::*;
     use crate::{
-        format::folder::{RunFolder, SnapshotArchive},
+        format::blocks_dir::{BlocksDir, SnapshotArchive},
         ingest::{AccountSet, read_archive},
     };
 
@@ -305,20 +305,20 @@ mod load_tests {
         unneeded: &[Pubkey],
         mini_dir: &Path,
     ) -> PathBuf {
-        let folder = RunFolder::create(mini_dir).unwrap();
+        let blocks_dir = BlocksDir::create(mini_dir).unwrap();
         let mut kept = AccountSet::default();
         read_archive(
             File::open(complete.path()).unwrap(),
             |slot, account| kept.offer(slot, &account, !unneeded.contains(&account.key)),
-            |path, file| folder.save_snapshot_file(path, file),
+            |path, file| blocks_dir.save_snapshot_file(path, file),
         )
         .unwrap();
-        folder.write_accounts(kept.stored()).unwrap();
+        blocks_dir.write_accounts(kept.stored()).unwrap();
         let snapshot = SnapshotArchive {
             slot: complete.slot(),
             hash: complete.hash().0,
         };
-        folder.write_snapshot_archive(snapshot).unwrap()
+        blocks_dir.write_snapshot_archive(snapshot).unwrap()
     }
 
     pub(super) fn agave_snapshot_dirs(dir: &Path) -> SnapshotConfig {

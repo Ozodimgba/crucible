@@ -10,7 +10,7 @@ use std::{
 };
 
 use crucible::{
-    format::{account_file::StoredAccount, folder::RunFolder},
+    format::{account_file::StoredAccount, blocks_dir::BlocksDir},
     ingest::{
         AccountFilter, AccountSet, Count, Download, KeyList, download, read_archive, vote_identity,
     },
@@ -116,7 +116,7 @@ impl Archive<'_> {
     /// Other files go to `save_files_to`, if given.
     pub fn read(
         self,
-        save_files_to: Option<&RunFolder>,
+        save_files_to: Option<&BlocksDir>,
         mut visit: impl FnMut(u64, StoredAccount),
     ) -> Result<(), MainError> {
         let Source { location, limit } = self.source;
@@ -135,7 +135,7 @@ impl Archive<'_> {
                 visit(slot, account);
             },
             |path, file| match save_files_to {
-                Some(folder) => folder.save_snapshot_file(path, file),
+                Some(blocks_dir) => blocks_dir.save_snapshot_file(path, file),
                 None => Ok(()),
             },
         );
@@ -152,15 +152,15 @@ impl Archive<'_> {
     }
 }
 
-/// Add the accounts a folder is missing, then pack its snapshot again.
-pub fn add_accounts(folder: &RunFolder, sources: &[Source]) -> Result<(), MainError> {
+/// Add the accounts the mini snapshot is missing, then pack it again.
+pub fn add_accounts(blocks_dir: &BlocksDir, sources: &[Source]) -> Result<(), MainError> {
     let mut held = HashSet::new();
     let mut wanted = KeyList::runtime_only().keys;
-    folder.read_accounts(|account| {
+    blocks_dir.read_accounts(|account| {
         held.insert(account.key);
         wanted.extend(vote_identity(&account.owner, account.data));
     })?;
-    wanted.extend(folder.read_not_held()?);
+    wanted.extend(blocks_dir.read_not_held()?);
     wanted.retain(|key| !held.contains(key));
     println!("{} accounts to look for", wanted.len());
 
@@ -181,8 +181,8 @@ pub fn add_accounts(folder: &RunFolder, sources: &[Source]) -> Result<(), MainEr
         return Ok(());
     }
 
-    folder.append_accounts(found.stored())?;
-    let snapshot = folder.write_snapshot_archive(folder.snapshot()?)?;
+    blocks_dir.append_accounts(found.stored())?;
+    let snapshot = blocks_dir.write_snapshot_archive(blocks_dir.snapshot()?)?;
     println!("mini snapshot: {}", snapshot.display());
     Ok(())
 }
