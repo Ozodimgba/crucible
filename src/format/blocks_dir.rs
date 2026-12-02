@@ -1,6 +1,5 @@
 //! Blocks on disk, with the mini snapshot they start from.
 //!
-//! - `run.txt`: the snapshot slot, then each block's slot and parent slot.
 //! - `blocks/<slot>.shreds`: a block's data shreds, end to end. All are one size.
 //! - `accounts`: the kept accounts, laid out as in a snapshot.
 //! - `snapshot/`: the snapshot's other files, untouched.
@@ -27,8 +26,8 @@ use crate::format::{
     block::DATA_SHRED_SIZE,
 };
 
-const RUN_LIST: &str = "run.txt";
 const BLOCKS: &str = "blocks";
+const BLOCK_SUFFIX: &str = ".shreds";
 const ACCOUNTS: &str = "accounts";
 const SNAPSHOT_FILES: &str = "snapshot";
 const GENESIS_ARCHIVE: &str = "genesis.tar.bz2";
@@ -60,20 +59,6 @@ impl SnapshotArchive {
             hash: hash.parse().ok()?,
         })
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ListedBlock {
-    pub slot: u64,
-    pub parent_slot: u64,
-}
-
-/// What `run.txt` says.
-#[derive(Debug, PartialEq, Eq)]
-pub struct BlockList {
-    pub snapshot_slot: u64,
-    /// Oldest first.
-    pub blocks: Vec<ListedBlock>,
 }
 
 #[derive(Debug, Clone)]
@@ -159,52 +144,38 @@ impl BlocksDir {
     }
 
     fn block_path(&self, slot: u64) -> PathBuf {
-        self.dir.join(BLOCKS).join(format!("{slot}.shreds"))
+        self.dir.join(BLOCKS).join(format!("{slot}{BLOCK_SUFFIX}"))
     }
 
-    /// Write the blocks, oldest first, each with its data shreds in order.
+    /// Write each block's data shreds, in order.
     pub fn write_blocks<'a>(
         &self,
-        snapshot_slot: u64,
-        blocks: impl IntoIterator<Item = (ListedBlock, &'a [Arc<Shred>])>,
+        blocks: impl IntoIterator<Item = (u64, &'a [Arc<Shred>])>,
     ) -> io::Result<()> {
         fs::create_dir_all(self.dir.join(BLOCKS))?;
-        let mut list = format!("snapshot_slot {snapshot_slot}\n");
-        for (block, shreds) in blocks {
-            let mut file = BufWriter::new(File::create(self.block_path(block.slot))?);
+        for (slot, shreds) in blocks {
+            let mut file = BufWriter::new(File::create(self.block_path(slot))?);
             for shred in shreds {
                 file.write_all(shred.payload().as_ref())?;
             }
             file.flush()?;
-            list.push_str(&format!(
-                "block {} parent {}\n",
-                block.slot, block.parent_slot
-            ));
         }
-        fs::write(self.dir.join(RUN_LIST), list)
+        Ok(())
     }
 
-    pub fn read_list(&self) -> io::Result<BlockList> {
-        let bad = || io::Error::new(io::ErrorKind::InvalidData, "run.txt is not as expected");
-        let text = fs::read_to_string(self.dir.join(RUN_LIST))?;
-        let mut snapshot_slot = None;
-        let mut blocks = Vec::new();
-        for line in text.lines() {
-            let words: Vec<&str> = line.split_whitespace().collect();
-            match words[..] {
-                ["snapshot_slot", slot] => snapshot_slot = Some(slot.parse().map_err(|_| bad())?),
-                // Older lists also have a bank hash.
-                ["block", slot, "parent", parent, ..] => blocks.push(ListedBlock {
-                    slot: slot.parse().map_err(|_| bad())?,
-                    parent_slot: parent.parse().map_err(|_| bad())?,
-                }),
-                _ => return Err(bad()),
-            }
+    /// The slots of the blocks, oldest first.
+    pub fn block_slots(&self) -> io::Result<Vec<u64>> {
+        let mut slots = Vec::new();
+        for entry in fs::read_dir(self.dir.join(BLOCKS))? {
+            let name = entry?.file_name();
+            let slot: Option<u64> = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(BLOCK_SUFFIX))
+                .and_then(|slot| slot.parse().ok());
+            slots.extend(slot);
         }
-        Ok(BlockList {
-            snapshot_slot: snapshot_slot.ok_or_else(bad)?,
-            blocks,
-        })
+        slots.sort_unstable();
+        Ok(slots)
     }
 
     pub fn read_block_shreds(&self, slot: u64) -> io::Result<Vec<Shred>> {
@@ -348,7 +319,6 @@ mod tests {
     fn what_is_written_can_be_read_back() {
         let blocks_dir = test_dir("write-run");
         let shreds = data_shreds_of_slot(102);
-        let listed = |slot, parent_slot| ListedBlock { slot, parent_slot };
         let (key, owner) = (Pubkey::new_unique(), Pubkey::new_unique());
         let account = StoredAccount {
             key,
@@ -359,19 +329,14 @@ mod tests {
             data: &[1, 2, 3, 4, 5],
         };
 
-        let blocks = [listed(102, 100), listed(103, 102)];
         blocks_dir
-            .write_blocks(100, blocks.map(|block| (block, &shreds[..])))
+            .write_blocks([(103, &shreds[..]), (102, &shreds[..])])
             .unwrap();
+        // Other files are not blocks.
+        fs::write(blocks_dir.dir.join(BLOCKS).join("notes"), "").unwrap();
         blocks_dir.write_accounts([account]).unwrap();
 
-        assert_eq!(
-            blocks_dir.read_list().unwrap(),
-            BlockList {
-                snapshot_slot: 100,
-                blocks: blocks.to_vec(),
-            }
-        );
+        assert_eq!(blocks_dir.block_slots().unwrap(), [102, 103]);
         let read_back = blocks_dir.read_block_shreds(102).unwrap();
         assert_eq!(read_back.len(), shreds.len());
         assert!(read_back.iter().zip(&shreds).all(|(a, b)| a == b.as_ref()));

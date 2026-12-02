@@ -21,7 +21,7 @@ use chainsmoker::{
 };
 use crucible::{
     format::{
-        blocks_dir::{BlocksDir, ListedBlock, SnapshotArchive},
+        blocks_dir::{BlocksDir, SnapshotArchive},
         keys::PendingKeys,
     },
     ingest::{
@@ -274,14 +274,11 @@ fn ingest_snapshot(
         println!("pass two failed, continuing without it: {e}");
     }
 
-    let blocks = run.blocks.iter().map(|block| {
-        let listed = ListedBlock {
-            slot: block.slot,
-            parent_slot: block.parent_slot,
-        };
-        (listed, block.shreds.as_slice())
-    });
-    blocks_dir.write_blocks(run.snapshot_slot, blocks)?;
+    let blocks = run
+        .blocks
+        .iter()
+        .map(|block| (block.slot, block.shreds.as_slice()));
+    blocks_dir.write_blocks(blocks)?;
     blocks_dir.write_accounts(kept.stored())?;
     println!(
         "wrote {} blocks and {} accounts to {}",

@@ -59,15 +59,6 @@ replay it:
 | `snapshot-<slot>-<hash>.tar.zst` | a full Agave snapshot, or a trimmed one |
 | `genesis.tar.bz2` | the chain's genesis |
 | `blocks/<slot>.shreds` | one block's data shreds, in order, one after another |
-| `run.txt` | the snapshot's slot, then each block and its parent, oldest first |
-
-`run.txt` looks like this:
-
-```
-snapshot_slot 100
-block 101 parent 100
-block 102 parent 101
-```
 
 The first block must build on the snapshot's slot. Nothing converts an Agave ledger into
 these files yet.

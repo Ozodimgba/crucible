@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use crucible::{
     format::{
         block::{DeshredError, footer_bank_hash},
-        blocks_dir::{BlockList, BlocksDir},
+        blocks_dir::BlocksDir,
     },
     replay::{WriteRecorder, accounts_not_held, load_bank, load_genesis, replay_blocks},
 };
@@ -86,16 +86,17 @@ fn replay(blocks_dir: &BlocksDir) -> Result<(), MainError> {
         &blocks_dir.genesis_archive(),
         &blocks_dir.unpacked_genesis(),
     )?;
-    let snapshot = blocks_dir.path().join(blocks_dir.snapshot()?.file_name());
+    let archive = blocks_dir.snapshot()?;
+    let snapshot = blocks_dir.path().join(archive.file_name());
+    let slots = blocks_dir.block_slots()?;
+    if slots.is_empty() {
+        return Err("there are no blocks to replay".into());
+    }
     let work_dir = blocks_dir.clear_work_dir()?;
 
     println!("loading {}", snapshot.display());
     let started = Instant::now();
-    let BlockList {
-        snapshot_slot,
-        blocks,
-    } = blocks_dir.read_list()?;
-    let writes = Arc::new(WriteRecorder::new(snapshot_slot));
+    let writes = Arc::new(WriteRecorder::new(archive.slot));
     let bank = load_bank(&snapshot, &genesis, &work_dir, Some(writes.clone()))?;
     println!(
         "loaded in {:?}: bank at slot {}, bank hash {}",
@@ -104,9 +105,9 @@ fn replay(blocks_dir: &BlocksDir) -> Result<(), MainError> {
         bank.hash()
     );
 
-    let shreds: Vec<_> = blocks
+    let shreds: Vec<_> = slots
         .iter()
-        .map(|block| blocks_dir.read_block_shreds(block.slot))
+        .map(|&slot| blocks_dir.read_block_shreds(slot))
         .collect::<Result<_, _>>()?;
 
     // Replay stops at the first bad block, so check every block up front.
@@ -135,17 +136,17 @@ fn replay(blocks_dir: &BlocksDir) -> Result<(), MainError> {
             block.slot, block.transactions, block.bank_hash
         );
     }
-    for listed in &blocks[replayed.len()..] {
-        println!("slot {}: not replayed", listed.slot);
+    for slot in &slots[replayed.len()..] {
+        println!("slot {slot}: not replayed");
     }
     println!(
         "replayed {} of {} blocks in {:?}. {matched} match the chain.",
         replayed.len(),
-        blocks.len(),
+        slots.len(),
         started.elapsed()
     );
 
-    if matched == blocks.len() {
+    if matched == slots.len() {
         return Ok(());
     }
 
