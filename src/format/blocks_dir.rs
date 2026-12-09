@@ -7,7 +7,8 @@
 //! - `genesis.tar.bz2`: the chain's genesis.
 //! - `not-held.txt`: after a failed replay, accounts the mini snapshot lacks.
 //! - `incremental.tar.zst`: ingest's copy of the incremental archive, for pass two.
-//! - `genesis/` and `work/`: what replay unpacks.
+//! - `shreds.pcapng.zst`: the blocks, exported for other runtimes.
+//! - `genesis/`, `work/` and `mithril/`: what replay unpacks.
 
 use std::{
     collections::HashSet,
@@ -20,9 +21,11 @@ use std::{
 use solana_hash::Hash;
 use solana_ledger::shred::Shred;
 use solana_pubkey::Pubkey;
+use solana_sdk_ids::system_program;
 
 use crate::format::{
     account_file::{AccountFileReader, StoredAccount, write_account},
+    bank_file::total_lamports,
     block::DATA_SHRED_SIZE,
 };
 
@@ -34,10 +37,16 @@ const GENESIS_ARCHIVE: &str = "genesis.tar.bz2";
 const NOT_HELD: &str = "not-held.txt";
 const INCREMENTAL_COPY: &str = "incremental.tar.zst";
 const UNPACKED_GENESIS: &str = "genesis";
+const SHREDCAP: &str = "shreds.pcapng.zst";
 const WORK_DIR: &str = "work";
+const MITHRIL_DIR: &str = "mithril";
 
 /// The largest account file Agave accepts.
 const MAX_ACCOUNT_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024;
+
+/// Holds the lamports of every account a mini snapshot leaves out, so its total
+/// is still right. Runtimes check the total when they load a snapshot.
+pub const FILLER: Pubkey = Pubkey::new_from_array(*b"crucible filler account.........");
 
 /// A snapshot's slot, and the hash in its file name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +106,10 @@ impl BlocksDir {
         ))
     }
 
+    pub fn snapshot_path(&self) -> io::Result<PathBuf> {
+        Ok(self.dir.join(self.snapshot()?.file_name()))
+    }
+
     pub fn genesis_archive(&self) -> PathBuf {
         self.dir.join(GENESIS_ARCHIVE)
     }
@@ -106,6 +119,11 @@ impl BlocksDir {
         self.dir.join(UNPACKED_GENESIS)
     }
 
+    /// Where the blocks are exported for other runtimes.
+    pub fn shredcap(&self) -> PathBuf {
+        self.dir.join(SHREDCAP)
+    }
+
     /// Where ingest keeps its copy of the incremental archive.
     pub fn incremental_copy(&self) -> PathBuf {
         self.dir.join(INCREMENTAL_COPY)
@@ -113,11 +131,20 @@ impl BlocksDir {
 
     /// Where Agave works during a replay, emptied of the last replay's files.
     pub fn clear_work_dir(&self) -> io::Result<PathBuf> {
-        let work_dir = self.dir.join(WORK_DIR);
-        if work_dir.exists() {
-            fs::remove_dir_all(&work_dir)?;
+        self.clear(WORK_DIR)
+    }
+
+    /// The same for Mithril.
+    pub fn clear_mithril_dir(&self) -> io::Result<PathBuf> {
+        self.clear(MITHRIL_DIR)
+    }
+
+    fn clear(&self, name: &str) -> io::Result<PathBuf> {
+        let dir = self.dir.join(name);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
         }
-        Ok(work_dir)
+        Ok(dir)
     }
 
     pub fn write_accounts<'a>(
@@ -200,8 +227,10 @@ impl BlocksDir {
     ///
     /// `snapshot` names it. Agave checks that hash against the bank inside.
     pub fn write_snapshot_archive(&self, snapshot: SnapshotArchive) -> io::Result<PathBuf> {
-        let accounts = self.dir.join(ACCOUNTS);
-        if fs::metadata(&accounts)?.len() > MAX_ACCOUNT_FILE_SIZE {
+        let filler = self.filler(snapshot.slot)?;
+        let accounts = File::open(self.dir.join(ACCOUNTS))?;
+        let size = accounts.metadata()?.len() + filler.len() as u64;
+        if size > MAX_ACCOUNT_FILE_SIZE {
             return Err(io::Error::other(
                 "the kept accounts are too big for one account file",
             ));
@@ -215,10 +244,55 @@ impl BlocksDir {
         tar.append_dir_all("snapshots", saved.join("snapshots"))?;
         tar.append_dir("accounts", &self.dir)?;
         // Agave wants one account file per slot. Ours is the snapshot's slot.
-        tar.append_path_with_name(&accounts, format!("accounts/{}.0", snapshot.slot))?;
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(size);
+        tar.append_data(
+            &mut header,
+            format!("accounts/{}.0", snapshot.slot),
+            accounts.chain(&filler[..]),
+        )?;
 
         tar.into_inner()?.finish()?.flush()?;
         Ok(path)
+    }
+
+    /// The filler account, as a snapshot stores it. Empty if none is needed.
+    fn filler(&self, slot: u64) -> io::Result<Vec<u8>> {
+        let mut filler = Vec::new();
+        let lamports = self.missing_lamports(slot)?;
+        if lamports > 0 {
+            let account = StoredAccount {
+                key: FILLER,
+                lamports,
+                rent_epoch: u64::MAX,
+                owner: system_program::ID,
+                executable: false,
+                data: &[],
+            };
+            write_account(&mut filler, &account)?;
+        }
+        Ok(filler)
+    }
+
+    /// How much less the kept accounts hold than the bank says exists.
+    fn missing_lamports(&self, slot: u64) -> io::Result<u64> {
+        let bank_file = self
+            .dir
+            .join(SNAPSHOT_FILES)
+            .join(format!("snapshots/{slot}/{slot}"));
+        let total = total_lamports(BufReader::new(File::open(bank_file)?))?;
+        let mut kept: u128 = 0;
+        self.read_accounts(|account| kept += u128::from(account.lamports))?;
+        u128::from(total)
+            .checked_sub(kept)
+            .and_then(|missing| missing.try_into().ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("the kept accounts hold {kept} lamports, but only {total} exist"),
+                )
+            })
     }
 
     /// Save one of the snapshot's own files.
@@ -289,6 +363,7 @@ mod tests {
     use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
 
     use super::*;
+    use crate::format::bank_file::tests::bank_file;
 
     fn test_dir(name: &str) -> BlocksDir {
         let dir = std::env::temp_dir().join(format!("crucible-{name}-{}", std::process::id()));
@@ -377,11 +452,12 @@ mod tests {
     #[test]
     fn the_archive_has_agaves_layout_and_reads_back() {
         let blocks_dir = test_dir("write-archive");
+        let bank_file = bank_file(1_000);
         blocks_dir
             .save_snapshot_file("version", &b"1.2.0"[..])
             .unwrap();
         blocks_dir
-            .save_snapshot_file("snapshots/100/100", &b"bank state"[..])
+            .save_snapshot_file("snapshots/100/100", &bank_file[..])
             .unwrap();
         blocks_dir
             .save_snapshot_file("snapshots/status_cache", &b"cache"[..])
@@ -419,16 +495,36 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(seen, vec![(100, key, 9)]);
+        // The filler makes up the total.
+        assert_eq!(seen, vec![(100, key, 9), (100, FILLER, 991)]);
         others.sort();
         assert_eq!(
             others,
             vec![
-                ("snapshots/100/100".to_string(), b"bank state".to_vec()),
+                ("snapshots/100/100".to_string(), bank_file),
                 ("snapshots/status_cache".to_string(), b"cache".to_vec()),
                 ("version".to_string(), b"1.2.0".to_vec()),
             ]
         );
+        fs::remove_dir_all(blocks_dir.dir).unwrap();
+    }
+
+    #[test]
+    fn more_lamports_than_exist_is_an_error() {
+        let blocks_dir = test_dir("too-many-lamports");
+        blocks_dir
+            .save_snapshot_file("snapshots/100/100", &bank_file(8)[..])
+            .unwrap();
+        let account = StoredAccount {
+            key: Pubkey::new_unique(),
+            lamports: 9,
+            rent_epoch: u64::MAX,
+            owner: Pubkey::new_unique(),
+            executable: false,
+            data: &[],
+        };
+        blocks_dir.write_accounts([account]).unwrap();
+        assert!(blocks_dir.missing_lamports(100).is_err());
         fs::remove_dir_all(blocks_dir.dir).unwrap();
     }
 

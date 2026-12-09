@@ -295,7 +295,7 @@ mod load_tests {
 
     use super::*;
     use crate::{
-        format::blocks_dir::{BlocksDir, SnapshotArchive},
+        format::blocks_dir::{BlocksDir, FILLER, SnapshotArchive},
         ingest::{AccountSet, read_archive},
     };
 
@@ -346,22 +346,23 @@ mod load_tests {
         let dir = test_dir("replay-load");
 
         // A staked leader, so there are stake and vote accounts.
-        let GenesisConfigInfo { genesis_config, .. } =
-            create_genesis_config_with_leader(1_000_000_000_000, &Pubkey::new_unique(), 1_000_000);
-        let original = Bank::new_for_tests(&genesis_config);
+        let GenesisConfigInfo {
+            mut genesis_config, ..
+        } = create_genesis_config_with_leader(1_000_000_000_000, &Pubkey::new_unique(), 1_000_000);
         // One account the run needs, and many it does not.
         let (needed, owner) = (Pubkey::new_unique(), Pubkey::new_unique());
-        original.store_account(
-            &needed,
-            &AccountSharedData::new_with_data(777, vec![0; 10], &owner),
+        genesis_config.add_account(
+            needed,
+            AccountSharedData::new_with_data(777, vec![0; 10], &owner),
         );
         let unneeded: Vec<Pubkey> = (0..100).map(|_| Pubkey::new_unique()).collect();
         for key in &unneeded {
-            original.store_account(
-                key,
-                &AccountSharedData::new_with_data(5, vec![0; 100], &owner),
+            genesis_config.add_account(
+                *key,
+                AccountSharedData::new_with_data(5, vec![0; 100], &owner),
             );
         }
+        let original = Bank::new_for_tests(&genesis_config);
         original.fill_bank_with_ticks_for_tests();
         original.set_block_id(Some(solana_hash::Hash::default()));
 
@@ -379,13 +380,18 @@ mod load_tests {
         assert_eq!(loaded.get_account(&needed), original.get_account(&needed));
         assert!(unneeded.iter().all(|key| loaded.get_account(key).is_none()));
 
-        // Without our settings Agave refuses it: the lamports don't add up.
-        let with_defaults = bank_from_snapshot_archives(
-            &[dir.join("work-defaults")],
+        // The filler makes up what we cut out, so Agave's total supply check passes too.
+        // Only the accounts hash check has to stay off.
+        assert_eq!(loaded.get_balance(&FILLER), 100 * 5);
+        for name in ["work-supply", "work-supply-bank"] {
+            fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        let with_supply_check = bank_from_snapshot_archives(
+            &[dir.join("work-supply")],
             &FullSnapshotArchiveInfo::new_from_path(mini).unwrap(),
             None,
             &SnapshotConfig {
-                bank_snapshots_dir: dir.join("work-defaults-bank"),
+                bank_snapshots_dir: dir.join("work-supply-bank"),
                 ..SnapshotConfig::new_load_only()
             },
             &genesis_config,
@@ -395,11 +401,15 @@ mod load_tests {
             None,
             false,
             false,
-            AccountsDbConfig::default(),
+            AccountsDbConfig {
+                skip_initial_hash_calc: true,
+                ..AccountsDbConfig::default()
+            },
             None,
             Arc::new(AtomicBool::new(false)),
-        );
-        assert!(with_defaults.is_err());
+        )
+        .unwrap();
+        assert_eq!(with_supply_check.hash(), original.hash());
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -429,21 +439,21 @@ mod block_tests {
     fn replay_on_a_trimmed_snapshot_gives_the_same_bank_hash() {
         let dir = test_dir("replay-blocks");
         let GenesisConfigInfo {
-            genesis_config,
+            mut genesis_config,
             mint_keypair,
             ..
         } = create_genesis_config_with_leader(1_000_000_000_000, &Pubkey::new_unique(), 1_000_000);
 
         // Slot 0, with accounts the block never touches.
-        let bank0 = Bank::new_for_tests(&genesis_config);
         let owner = Pubkey::new_unique();
         let unneeded: Vec<Pubkey> = (0..100).map(|_| Pubkey::new_unique()).collect();
         for key in &unneeded {
-            bank0.store_account(
-                key,
-                &AccountSharedData::new_with_data(5, vec![0; 100], &owner),
+            genesis_config.add_account(
+                *key,
+                AccountSharedData::new_with_data(5, vec![0; 100], &owner),
             );
         }
+        let bank0 = Bank::new_for_tests(&genesis_config);
         bank0.fill_bank_with_ticks_for_tests();
         // A bank must belong to forks before it can run programs.
         let (bank0, _complete_chain_forks) = Bank::wrap_with_bank_forks_for_tests(bank0);

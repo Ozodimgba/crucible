@@ -15,7 +15,6 @@ ingest = [
     "dep:reqwest",
     "dep:solana-builtins",
     "dep:solana-gossip",
-    "dep:solana-keypair",
     "dep:solana-sha256-hasher",
     "dep:solana-signer",
 ]
@@ -58,7 +57,7 @@ solana-unified-scheduler-pool = { version = "4.4.2", features = ["agave-unstable
 solana-signer = { version = "4.0", optional = true }
 tar = "0.4"
 solana-message = "5.0"
-solana-keypair = { version = "4.0", optional = true }
+solana-keypair = "4.0"
 solana-ledger = { version = "4.4.2", features = ["agave-unstable-api"] }
 thiserror = "2.0"
 tokio = { version = "1.47.1", features = ["rt-multi-thread", "sync"], optional = true }
@@ -66,7 +65,6 @@ wincode = "0.6"
 zstd = "0.14"
 
 [dev-dependencies]
-solana-keypair = "4.0"
 solana-signer = "4.0"
 solana-runtime = { version = "4.4.2", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-signature = { version = "3.5", features = ["verify"] }
